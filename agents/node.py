@@ -703,6 +703,28 @@ def _extract_fenced_blocks(text: str) -> list[tuple[str, str]]:
     return blocks
 
 
+_LANG_COMMENT_SYNTAX: dict[str, str] = {
+    "python":     "# single-line  (no /* */ block comments)",
+    "html":       "<!-- comment --> only — never # or //",
+    "css":        "/* comment */ only — never # or //",
+    "javascript": "// single-line or /* */ block",
+    "typescript": "// single-line or /* */ block",
+    "bash":       "# single-line only",
+    "sh":         "# single-line only",
+    "markdown":   "no comments — plain text only",
+    "json":       "NO COMMENTS — JSON has no comment syntax",
+    "yaml":       "# single-line only",
+    "rust":       "// single-line or /* */ block",
+}
+
+def _comment_syntax_note(lang: str) -> str:
+    """Return a comment-syntax rule line for the given language."""
+    note = _LANG_COMMENT_SYNTAX.get(lang.lower(), "")
+    if not note:
+        return ""
+    return f"• COMMENT SYNTAX for {lang.upper()}: {note} — do NOT mix syntaxes\n"
+
+
 def _extract_content_for_bin(text: str, fence_lang: str) -> str:
     """Extract the largest fenced block matching fence_lang, falling back to any fenced block."""
     blocks = _extract_fenced_blocks(text)
@@ -1316,10 +1338,20 @@ class AgentNode:
                         failed_workers.append((worker, f"SyntaxError: {e}"))
                         continue
                 else:
-                    # Non-Python: reject if worker wrote a Python function wrapper instead of raw content
-                    if code.strip().startswith("def ") or code.strip().startswith("import "):
+                    # Non-Python: reject Python wrappers or prose leaking out of comments
+                    stripped = code.strip()
+                    if stripped.startswith("def ") or stripped.startswith("import "):
                         failed_workers.append((worker, f"Worker output raw Python instead of {_tgt_ext.upper()}"))
                         continue
+                    # Detect reasoning/prose leaked outside valid comment syntax
+                    # For CSS/JS: text outside of /* */ that looks like English prose sentences is invalid
+                    if _tgt_ext in ("css", "js", "javascript", "ts", "typescript"):
+                        # A closing */ followed by non-whitespace non-selector text is a leak
+                        import re as _re_audit
+                        prose_after_comment = _re_audit.search(r'\*/\s*\n\s*[A-Za-z][^{};/\n]{20,}', code)
+                        if prose_after_comment:
+                            failed_workers.append((worker, f"Prose/reasoning text leaked into {_tgt_ext.upper()} output after comment block"))
+                            continue
 
             failed_ids = {id(fw) for fw, _ in failed_workers}
 
@@ -1368,10 +1400,13 @@ class AgentNode:
                 if not _bf.exists():
                     _bf = ws / "bin" / f"{worker.task_id}.py"
                 existing_code = _bf.read_text() if _bf.exists() else ""
+                _comment_rule_retry = _comment_syntax_note(_tgt_ext)
                 worker._audit_feedback = (
                     f"Previous attempt failed: {reason}\n"
                     f"Your previous output:\n```{_fence_lang}\n{existing_code}\n```\n"
-                    f"Please fix the issue and rewrite the complete {'function' if _is_python else 'section'}."
+                    f"Please fix the issue and rewrite the complete {'function' if _is_python else 'section'}.\n"
+                    + (f"REMINDER: {_comment_rule_retry}" if _comment_rule_retry else "")
+                    + "REMINDER: Output ONLY valid code/markup — NO prose, NO reasoning text.\n"
                 )
 
             await asyncio.gather(*[w.run(semaphore) for w, _ in failed_workers])
@@ -1674,6 +1709,7 @@ class AgentNode:
                         forbidden_note = ("\nFORBIDDEN:\n" + "\n".join(f"• {f}" for f in forbidden)) if forbidden else ""
 
                         _tech_line = (f"\nTECH CONVENTIONS: {self._tech}" if self._tech else "")
+                        _comment_rule = _comment_syntax_note(_tgt_ext)
                         system = (
                             f"You are a content worker writing raw {_tgt_ext.upper()} for a multi-agent project.\n"
                             f"TARGET FILE: {_tgt}\n"
@@ -1686,6 +1722,8 @@ class AgentNode:
                             f"RULES:\n"
                             f"• Output ONLY raw {_tgt_ext.upper()} — no Python functions, no wrappers, no explanations\n"
                             f"• Write complete, valid {_tgt_ext.upper()} — no placeholders, no TODOs\n"
+                            f"• NO reasoning, thinking, or prose in the output — pure {_tgt_ext.upper()} only\n"
+                            f"{_comment_rule}"
                             f"• Output ONE fenced block: ```{_fence_lang}\n<your {_tgt_ext.upper()}>\n```"
                         )
                 else:
@@ -1731,7 +1769,9 @@ class AgentNode:
                        if _is_python else
                        "• Write ONLY your assigned section/component — no placeholders\n"
                        "• Complete, valid output only — no TODOs, no ellipsis\n"
+                       "• NO reasoning, thinking, or prose in the output — pure code/markup only\n"
                        "• Reference other components by the names/classes defined in the interfaces\n"
+                       + _comment_syntax_note(_tgt_ext)
                     )
                     + "• CRITICAL: If your output needs to reference triple backticks, "
                     "use '`' * 3 or chr(96) * 3 — never write raw ``` inside your output.\n"
