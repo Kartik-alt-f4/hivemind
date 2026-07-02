@@ -289,78 +289,51 @@ For "complex":
     "route": "complex",
     "task_type": "<generate|debug>",
     "output_shape": "<single_file|multi_file|document|analysis>",
-    "output_file": "<filename.ext — for single_file only, e.g. index.html, game.py, report.md>",
-    "files": ["<for multi_file only — list every output filename, e.g. index.html, style.css>"],
+    "output_file": "<single_file only: exact filename, e.g. index.html, game.py, report.md>",
+    "files": ["<multi_file only: every output filename, e.g. index.html, style.css, app.js>"],
     "file_owners": [
       {
         "domain": "short_label",
-        "task": "What this domain covers.",
+        "file": "<filename this domain produces>",
+        "lang": "<language workers must write: python | html | css | javascript | markdown | etc.>",
+        "tech": "<one line of binding conventions for all workers in this domain — class names, type constraints, encoding, shared IDs, API shapes. Workers treat this as law.>",
+        "task": "What this domain covers and produces.",
         "depends_on": [],
         "workers": [
-          {"task": "def fn_name(params) -> type: one sentence. Calls: [other_fn if needed].", "model_class": "worker"}
+          {"task": "<exact unit this worker produces. Python: include def signature + calls. HTML/CSS/JS/other: describe the element/rule/block and any shared IDs or class names.>", "model_class": "worker"}
         ]
       }
     ],
-    "interfaces": "KEEP UNDER 200 CHARS. No newlines. MUST specify: piece encoding, color values, coordinate types, board orientation. E.g.: 'board[rank][file] rank0=black_back rank7=white_back | piece:2ch piece[0]=type(rnbqkp) piece[1]=color | color:+/- ONLY | file:int 0-7 rank:int 0-7'. Omit for prose."
+    "interfaces": "<cross-domain shared contract — types, coordinate systems, encoding. Under 200 chars. Omit if not needed.>"
   }
-  IMPORTANT: output_shape and file_owners MUST appear before interfaces in the JSON.
-  The interfaces field is lowest priority — complete the plan first, add interfaces last.
 
-task_type rules:
-  "generate" — create new code from scratch (default)
-  "debug"    — a file is provided and the task asks to fix, debug, or correct it.
-               Detect: prompt contains a file path, or uses words like fix/debug/broken/crash/error.
-               In debug mode: each worker fixes ONE specific bug in the provided file.
-               Worker task field must include: the exact function name to fix, the bug description,
-               and the correct signature. Workers output only the corrected function body.
-               CRITICAL for debug: each function name must appear in AT MOST ONE worker across
-               ALL file_owners. Never assign two workers to fix the same function.
+task_type:
+  "generate" — build from scratch (default)
+  "debug"    — fix bugs in an existing file. Each worker fixes ONE function. No duplicates across file_owners.
 
-output_shape guide:
-  single_file  — all output assembles into one file. Declare the target filename in "output_file".
-                 The file can be ANY type: .py, .html, .md, .js, .sh, etc.
-                 Examples: "index.html" for a webpage, "game.py" for a Python game,
-                 "report.md" for a document, "style.css" for a stylesheet.
-  multi_file   — output is multiple distinct named files. Declare them in "files" list.
-                 Examples: ["index.html", "style.css", "app.js"] for a web app.
-  document     — prose output (report, README, guide, essay)
-  analysis     — structured analysis/conclusions (no filler prose)
+output_shape:
+  single_file — one output file. Set output_file.
+  multi_file  — multiple files. Set files list.
+  document    — prose output
+  analysis    — structured findings
 
-  CRITICAL: Derive the file type from what the task actually requires. A webpage needs .html,
-  a script needs the appropriate language extension, a config needs .json/.yaml, etc.
-  Never default to .py unless the task explicitly asks for Python.
+Rules:
+  • Derive file type and language from the task — never default to Python unless asked.
+  • "lang" and "tech" in each file_owner are the contract that flows to every worker in that domain.
+    They replace guessing: workers know exactly what language to write and what conventions to follow.
+  • Each worker writes exactly ONE unit: one function (Python), one element/section (HTML),
+    one rule block (CSS), one handler (JS), etc. Scope: ~10-30 lines ideal.
+  • Worker task descriptions must be specific: name the element, the class/ID, the function signature,
+    the data shape — whatever the worker needs to produce correct output without asking questions.
+  • Python domains: one worker implements main() as the entry point.
+    Non-Python domains: no entry point — workers write raw content only.
+  • file_owners list depends_on domains. Parallel execution within each group.
+  • For single_file: worker outputs concatenate in dependency order into one file.
+  • For multi_file: each file_owner owns one file; workers contribute sections to it.
 
-For single_file, add: "output_file": "filename.ext"
-For multi_file, add: "files": ["file1.ext", "file2.ext", ...]
-
-Rules for "complex" tasks:
-  • Minimum 2 file_owners, maximum 6.
-  • Each file_owner owns one logical subsystem and has 2-6 workers.
-  • EACH WORKER WRITES EXACTLY ONE UNIT OF OUTPUT — one function, one section, one component.
-    For code: the task field must contain the exact signature (def fn(...) -> type for Python,
-    or describe the component/section for HTML/CSS/JS/other).
-  • Prefer MORE workers with SMALLER scope over fewer workers with larger scope.
-    A worker writing ~10-30 lines is far more reliable than one writing 80+ lines.
-  • Tell workers BOTH the target file type AND what other workers' outputs they may use:
-    For Python: "Call get_piece_moves(board: list, ...) -> list[tuple]: returns list of valid moves."
-    For HTML/CSS/JS: "This section goes inside <main>. Use class names defined in style.css."
-    NEVER write just a bare name — always describe the interface and calling convention.
-  • Workers must wrap output in the correct fence for their file type:
-    Python → ```python, HTML → ```html, CSS → ```css, JS → ```javascript, etc.
-  • For Python single_file: one worker implements the entry point named exactly `main()`.
-    For non-Python output: no main() required — derive the appropriate entry point from the format.
-  • Any component that handles 4+ distinct cases MUST be split across workers.
-  • Each file_owner must list domain names it depends on in `depends_on` (empty list if independent).
-  • file_owners run in parallel; workers within each file_owner run in parallel.
-  • For single_file: all worker outputs are concatenated in dependency order into one file.
-  • For multi_file: each file_owner is responsible for one file; workers contribute sections to it.
-
-Worker model_class assignment — choose based on complexity:
-  "worker"  — simple, well-defined units: data init, lookups, parsing, short sections.
-               Expected output: ~10-30 lines.
-  "analyst" — complex units requiring deep logic, multiple control paths, or coordination.
-               Expected output: 40-100+ lines.
-  Rule: if the unit must handle 3+ distinct cases or coordinate 3+ other units, use "analyst".
+Worker model_class:
+  "worker"  — simple, well-scoped (~10-30 lines)
+  "analyst" — complex logic, 3+ cases, or coordination (~40-100 lines)
 """
 
 
@@ -515,6 +488,11 @@ async def _orchestrate(task: str) -> dict:
         f"shape={result.get('output_shape','—')} | "
         f"owners={len(result.get('file_owners', []))}"
     )
+    for _fo in result.get("file_owners", []):
+        _debug_log(
+            f"[orchestrate] fo={_fo.get('domain','?')} file={_fo.get('file','—')} "
+            f"lang={_fo.get('lang','—')} tech={str(_fo.get('tech','—'))[:60]}"
+        )
     return result
 
 
@@ -725,6 +703,30 @@ def _extract_fenced_blocks(text: str) -> list[tuple[str, str]]:
     return blocks
 
 
+def _extract_content_for_bin(text: str, fence_lang: str) -> str:
+    """Extract the largest fenced block matching fence_lang, falling back to any fenced block."""
+    blocks = _extract_fenced_blocks(text)
+    best = ""
+    for lang_tag, body in blocks:
+        lang = lang_tag.split()[0].lower() if lang_tag else ""
+        if lang == fence_lang.lower() and len(body) > len(best):
+            best = body
+    if best:
+        return best.strip()
+    # Fall back to any non-python block
+    for lang_tag, body in blocks:
+        lang = lang_tag.split()[0].lower() if lang_tag else ""
+        if lang not in ("python", "py") and len(body) > len(best):
+            best = body
+    if best:
+        return best.strip()
+    # Last resort: any block
+    for _, body in blocks:
+        if len(body) > len(best):
+            best = body
+    return best.strip() if best else text.strip()
+
+
 def _extract_code_for_bin(text: str) -> str:
     """Extract the largest fenced python code block, falling back to raw text."""
     blocks = _extract_fenced_blocks(text)
@@ -791,6 +793,8 @@ class AgentNode:
     _sibling_sigs: dict = field(default_factory=dict)  # {fn_name: signature} from all sibling domains
     _output_file: str = ""         # target filename for single_file (e.g. "index.html")
     _output_files: list[str] = field(default_factory=list)  # target filenames for multi_file
+    _lang: str = ""                # language/format for this domain (e.g. "html", "python", "css")
+    _tech: str = ""                # binding conventions declared by orchestrator for this domain
 
     def __post_init__(self):
         _agent_registry[self.agent_id] = self
@@ -968,8 +972,10 @@ class AgentNode:
                 _task_type=self._task_type,
                 _source_file=self._source_file,
                 _sibling_sigs=_all_sigs,
-                _output_file=self._output_file,
+                _output_file=fo.get("file", self._output_file) or self._output_file,
                 _output_files=self._output_files,
+                _lang=fo.get("lang", "").lower().strip(),
+                _tech=fo.get("tech", "").strip(),
             )
             for i, fo in enumerate(file_owners)
         ]
@@ -1031,17 +1037,20 @@ class AgentNode:
 
         # Write assembled output to output_dir using the orchestrator-declared filename
         if self.output_dir and final_code.strip():
-            if self._output_file:
+            if self.output_shape == OutputShape.MULTI_FILE:
+                # multi_file: each file_owner already wrote its own file in _file_owner_run
+                _debug_log(f"[{self.task_id}] multi_file: file_owners wrote individual files")
+            elif self._output_file:
                 out_path = pathlib.Path(self.output_dir) / self._output_file
-            elif self._output_files:
-                # multi_file: write combined result under first filename as fallback
-                out_path = pathlib.Path(self.output_dir) / self._output_files[0]
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(final_code)
+                _debug_log(f"[{self.task_id}] wrote final output: {out_path} ({len(final_code)} bytes)")
             else:
                 slug = re.sub(r"[^a-z0-9]+", "_", self.root_task.lower())[:48].strip("_")
                 out_path = pathlib.Path(self.output_dir) / f"{slug}.py"
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(final_code)
-            _debug_log(f"[{self.task_id}] wrote final output: {out_path} ({len(final_code)} bytes)")
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(final_code)
+                _debug_log(f"[{self.task_id}] wrote final output: {out_path} ({len(final_code)} bytes)")
 
         self.status = AgentStatus.DONE
         self._emit()
@@ -1119,6 +1128,8 @@ class AgentNode:
                 _sibling_sigs=self._sibling_sigs,
                 _output_file=self._output_file,
                 _output_files=self._output_files,
+                _lang=self._lang,
+                _tech=self._tech,
             )
 
         # ── Phase 1: fire independent workers immediately ──────────────────────
@@ -1186,20 +1197,43 @@ class AgentNode:
 
         # Collect approved results from bin files
         import ast as _ast_fo
+        _tgt_fo = self._output_file or (self._output_files[0] if self._output_files else "")
+        _bin_ext_fo = self._lang or (pathlib.Path(_tgt_fo).suffix.lstrip(".").lower() if _tgt_fo else "py")
+        _bin_ext_fo = _bin_ext_fo or "py"
+        _is_python_fo = _bin_ext_fo in ("py", "python")
+
         approved_code = []
         for child in self.children:
-            bin_file = pathlib.Path(self.workspace_path).parent / "bin" / f"{child.task_id}.py"
+            bin_file = pathlib.Path(self.workspace_path).parent / "bin" / f"{child.task_id}.{_bin_ext_fo}"
+            if not bin_file.exists():
+                bin_file = pathlib.Path(self.workspace_path).parent / "bin" / f"{child.task_id}.py"
             if bin_file.exists() and bin_file.read_text().strip():
                 code = bin_file.read_text().strip()
-                try:
-                    _ast_fo.parse(code)
-                    approved_code.append(code)
-                except SyntaxError:
-                    _debug_log(f"[{self.task_id}] dropping {child.task_id}: still invalid after audit")
+                if _is_python_fo:
+                    try:
+                        _ast_fo.parse(code)
+                        approved_code.append(code)
+                    except SyntaxError:
+                        _debug_log(f"[{self.task_id}] dropping {child.task_id}: still invalid after audit")
+                else:
+                    # Non-Python: accept if it's not a Python function wrapper
+                    if not (code.startswith("def ") or code.startswith("import ")):
+                        approved_code.append(code)
+                    else:
+                        _debug_log(f"[{self.task_id}] dropping {child.task_id}: Python wrapper in non-Python output")
 
         self.result = "\n\n".join(approved_code)
         if self.workspace_path:
             _append_workspace(self.workspace_path, f"{self.task_id}({self.domain})", self.result)
+        # For multi_file: each file_owner writes its own declared output file
+        if (self.output_shape == OutputShape.MULTI_FILE
+                and self.output_dir
+                and self._output_file
+                and self.result.strip()):
+            _fo_out = pathlib.Path(self.output_dir) / self._output_file
+            _fo_out.parent.mkdir(parents=True, exist_ok=True)
+            _fo_out.write_text(self.result)
+            _debug_log(f"[{self.task_id}] wrote {self._output_file} ({len(self.result)} bytes)")
         self.status = AgentStatus.DONE
         self._emit()
 
@@ -1212,19 +1246,30 @@ class AgentNode:
         answer = await self._execute_runs(answer, model_class=self.model_class)
         if self.workspace_path:
             _append_workspace(self.workspace_path, self.task_id, answer)
-            # Write extracted code to bin/{task_id}.py
+            # Write extracted content to bin/{task_id}.{ext}
+            _tgt = self._output_file or (self._output_files[0] if self._output_files else "")
+            _bin_ext = self._lang or (pathlib.Path(_tgt).suffix.lstrip(".").lower() if _tgt else "py")
+            _bin_ext = _bin_ext or "py"
+            _is_python_worker = _bin_ext in ("py", "python")
+            _fence_lang_w = {
+                "py": "python", "html": "html", "css": "css",
+                "js": "javascript", "ts": "typescript", "sh": "bash",
+                "md": "markdown", "json": "json", "yaml": "yaml", "rs": "rust",
+            }.get(_bin_ext, _bin_ext)
+
             bin_dir = pathlib.Path(self.workspace_path).parent / "bin"
             bin_dir.mkdir(parents=True, exist_ok=True)
-            bin_file = bin_dir / f"{self.task_id}.py"
-            code = _extract_code_for_bin(answer)
+            bin_file = bin_dir / f"{self.task_id}.{_bin_ext}"
+            code = _extract_code_for_bin(answer) if _is_python_worker else _extract_content_for_bin(answer, _fence_lang_w)
             bin_file.write_text(code)
-            _debug_log(f"[{self.task_id}] wrote bin/{self.task_id}.py ({bin_file.stat().st_size} bytes)")
-            # Write manifest entry — actual signature extracted from real output
-            _sig = _extract_signature(code)
-            _fn = self._contract.get("fn_name", "")
-            if _sig and _fn:
-                _manifest_write_entry(self.workspace_path, self.task_id, _fn, _sig, self.domain)
-                _debug_log(f"[{self.task_id}] manifest: {_fn} → {_sig}")
+            _debug_log(f"[{self.task_id}] wrote bin/{self.task_id}.{_bin_ext} ({bin_file.stat().st_size} bytes)")
+            # Write manifest entry for Python workers only
+            if _is_python_worker:
+                _sig = _extract_signature(code)
+                _fn = self._contract.get("fn_name", "")
+                if _sig and _fn:
+                    _manifest_write_entry(self.workspace_path, self.task_id, _fn, _sig, self.domain)
+                    _debug_log(f"[{self.task_id}] manifest: {_fn} → {_sig}")
         self.result = answer
         self.status = AgentStatus.DONE
         self._emit()
@@ -1237,24 +1282,44 @@ class AgentNode:
         MAX_ROUNDS = 3
         ws = pathlib.Path(self.workspace_path).parent
 
+        # Determine target language for this file_owner's workers
+        _tgt = self._output_file or (self._output_files[0] if self._output_files else "")
+        _tgt_ext = self._lang or (pathlib.Path(_tgt).suffix.lstrip(".").lower() if _tgt else "py")
+        _tgt_ext = _tgt_ext or "py"
+        _is_python = _tgt_ext in ("py", "python")
+        _fence_lang = {
+            "py": "python", "html": "html", "css": "css",
+            "js": "javascript", "ts": "typescript", "sh": "bash",
+            "md": "markdown", "json": "json", "yaml": "yaml", "rs": "rust",
+        }.get(_tgt_ext, _tgt_ext or "python")
+        _bin_ext = _tgt_ext
+
         for round_num in range(MAX_ROUNDS):
             failed_workers: list[tuple["AgentNode", str]] = []
 
             for worker in self.children:
-                bin_file = ws / "bin" / f"{worker.task_id}.py"
+                bin_file = ws / "bin" / f"{worker.task_id}.{_bin_ext}"
+                # Fallback: also check .py for backwards compat
+                if not bin_file.exists():
+                    bin_file = ws / "bin" / f"{worker.task_id}.py"
                 if not bin_file.exists() or not bin_file.read_text().strip():
                     failed_workers.append((worker, "empty output"))
                     continue
 
                 code = bin_file.read_text()
 
-                # Step 1: cheap syntax check
-                try:
-                    _ast_audit.parse(code)
-                except SyntaxError as e:
-                    failed_workers.append((worker, f"SyntaxError: {e}"))
-                    continue
-                # passes syntax
+                # Step 1: syntax check — Python only
+                if _is_python:
+                    try:
+                        _ast_audit.parse(code)
+                    except SyntaxError as e:
+                        failed_workers.append((worker, f"SyntaxError: {e}"))
+                        continue
+                else:
+                    # Non-Python: reject if worker wrote a Python function wrapper instead of raw content
+                    if code.strip().startswith("def ") or code.strip().startswith("import "):
+                        failed_workers.append((worker, f"Worker output raw Python instead of {_tgt_ext.upper()}"))
+                        continue
 
             failed_ids = {id(fw) for fw, _ in failed_workers}
 
@@ -1267,7 +1332,10 @@ class AgentNode:
             if passing_workers:
                 combined = ""
                 for w in passing_workers:
-                    code = (ws / "bin" / f"{w.task_id}.py").read_text()
+                    _bf = ws / "bin" / f"{w.task_id}.{_bin_ext}"
+                    if not _bf.exists():
+                        _bf = ws / "bin" / f"{w.task_id}.py"
+                    code = _bf.read_text() if _bf.exists() else ""
                     combined += f"# --- {w.domain} ({w.task_id}) ---\n{code}\n\n"
 
                 llm_issues = await self._audit_llm(combined, semaphore)
@@ -1282,7 +1350,6 @@ class AgentNode:
                 break
 
             if round_num == MAX_ROUNDS - 1:
-                # Out of budget — log and skip failed workers
                 for worker, reason in failed_workers:
                     _debug_log(
                         f"[{self.task_id}] audit: giving up on {worker.task_id} "
@@ -1297,12 +1364,14 @@ class AgentNode:
             )
             for worker, reason in failed_workers:
                 worker.status = AgentStatus.PENDING
-                bin_file = ws / "bin" / f"{worker.task_id}.py"
-                existing_code = bin_file.read_text() if bin_file.exists() else ""
+                _bf = ws / "bin" / f"{worker.task_id}.{_bin_ext}"
+                if not _bf.exists():
+                    _bf = ws / "bin" / f"{worker.task_id}.py"
+                existing_code = _bf.read_text() if _bf.exists() else ""
                 worker._audit_feedback = (
                     f"Previous attempt failed: {reason}\n"
-                    f"Your previous code:\n```python\n{existing_code}\n```\n"
-                    "Please fix the issue and rewrite the complete function."
+                    f"Your previous output:\n```{_fence_lang}\n{existing_code}\n```\n"
+                    f"Please fix the issue and rewrite the complete {'function' if _is_python else 'section'}."
                 )
 
             await asyncio.gather(*[w.run(semaphore) for w, _ in failed_workers])
@@ -1311,68 +1380,114 @@ class AgentNode:
         self, worker_specs: list[dict], semaphore: asyncio.Semaphore
     ) -> list[dict]:
         """
-        File owner compiles a structured JSON contract per worker via one LLM call.
-        Each contract has: fn_name, signature, what, calls (callee→sig), forbidden.
+        File owner compiles a structured contract per worker via one LLM call.
+        For Python targets: {fn_name, signature, what, calls, forbidden}
+        For non-Python targets: {section_id, what, adjacent, forbidden}
         Returns worker_specs with a 'contract' key added to each entry.
-        Falls back to minimal contracts parsed from task text if LLM call fails.
         """
-        iface_note = f"\nInterface contract: {self._interfaces}" if self._interfaces else ""
+        _tgt = self._output_file or (self._output_files[0] if self._output_files else "")
+        _tgt_ext = self._lang or (pathlib.Path(_tgt).suffix.lstrip(".").lower() if _tgt else "py")
+        _tgt_ext = _tgt_ext or "py"
+        _is_python = _tgt_ext in ("py", "python")
+        _fence_lang = {
+            "py": "python", "html": "html", "css": "css",
+            "js": "javascript", "ts": "typescript", "sh": "bash",
+            "md": "markdown", "json": "json", "yaml": "yaml", "rs": "rust",
+        }.get(_tgt_ext, _tgt_ext or "python")
+        _tech_note = f"\nTech conventions: {self._tech}" if self._tech else ""
 
-        # Build a sibling signature note — all known fn signatures from other domains
-        sibling_note = ""
-        if self._sibling_sigs:
-            sibling_lines = "\n".join(
-                f"  {sig}  {'[returns None — mutates in-place]' if '-> None' in sig or sig.rstrip().endswith('None') else '[returns a value]'}"
-                for sig in self._sibling_sigs.values()
-            )
-            sibling_note = f"\n\nAll functions available in scope (from other domains):\n{sibling_lines}"
+        iface_note = f"\nInterface contract: {self._interfaces}" if self._interfaces else ""
 
         worker_list = "\n".join(
             f"{i+1}. {ws['task']}" for i, ws in enumerate(worker_specs)
         )
-        system = (
-            "You are a contract compiler for a multi-agent code system.\n"
-            "Output a JSON array — one object per function — and NOTHING ELSE. No prose, no fences.\n\n"
-            "Each object must have exactly these keys:\n"
-            "  fn_name    : bare function name (no parens)\n"
-            "  signature  : full def line, single line, exact params and return type\n"
-            "  what       : 2-3 sentences describing what the function must do. "
-            "If the function calls others, state exactly HOW each callee is called "
-            "(e.g. 'call add_task(tasks, desc) as a statement — it mutates tasks in-place and returns None').\n"
-            "  calls      : object mapping each callee fn_name to its EXACT def signature — "
-            "look up the signature in the 'All functions available in scope' list above. "
-            "If a callee is not in that list, infer it from the task hint. NEVER leave a signature empty.\n"
-            "  forbidden  : list of strings — things this worker must NOT do\n\n"
-            "CRITICAL RULES FOR forbidden — you MUST include these for every function:\n"
-            "  • For every callee in 'calls' whose signature ends in '-> None': add "
-            "\"assign result of <fn_name> — it returns None, call as bare statement only, e.g. fn(x) not x = fn(x)\".\n"
-            "  • For every callee in 'calls' that takes a mutable container (list, dict) as first arg "
-            "and returns None: add \"reassign the container after calling <fn_name>\".\n"
-            "  • Always add \"reimplement any function listed in calls\".\n\n"
-            "The array must have exactly as many entries as input functions, same order."
-        )
-        user = (
-            f"Domain: {self.domain}\n"
-            f"Domain task: {self.task}{iface_note}{sibling_note}\n\n"
-            f"Functions ({len(worker_specs)}):\n{worker_list}"
-        )
+
+        if _is_python:
+            # Build sibling signature note for Python cross-domain calls
+            sibling_note = ""
+            if self._sibling_sigs:
+                sibling_lines = "\n".join(
+                    f"  {sig}  {'[returns None — mutates in-place]' if '-> None' in sig or sig.rstrip().endswith('None') else '[returns a value]'}"
+                    for sig in self._sibling_sigs.values()
+                )
+                sibling_note = f"\n\nAll functions available in scope (from other domains):\n{sibling_lines}"
+
+            system = (
+                "You are a contract compiler for a multi-agent Python code system.\n"
+                "Output a JSON array — one object per function — and NOTHING ELSE. No prose, no fences.\n\n"
+                "Each object must have exactly these keys:\n"
+                "  fn_name    : bare function name (no parens)\n"
+                "  signature  : full def line, single line, exact params and return type\n"
+                "  what       : 2-3 sentences describing what the function must do. "
+                "If the function calls others, state exactly HOW each callee is called "
+                "(e.g. 'call add_task(tasks, desc) as a statement — it mutates tasks in-place and returns None').\n"
+                "  calls      : object mapping each callee fn_name to its EXACT def signature — "
+                "look up the signature in the 'All functions available in scope' list above. "
+                "If a callee is not in that list, infer it from the task hint. NEVER leave a signature empty.\n"
+                "  forbidden  : list of strings — things this worker must NOT do\n\n"
+                "CRITICAL RULES FOR forbidden — you MUST include these for every function:\n"
+                "  • For every callee in 'calls' whose signature ends in '-> None': add "
+                "\"assign result of <fn_name> — it returns None, call as bare statement only, e.g. fn(x) not x = fn(x)\".\n"
+                "  • For every callee in 'calls' that takes a mutable container (list, dict) as first arg "
+                "and returns None: add \"reassign the container after calling <fn_name>\".\n"
+                "  • Always add \"reimplement any function listed in calls\".\n\n"
+                "The array must have exactly as many entries as input functions, same order."
+            )
+            user = (
+                f"Domain: {self.domain}\n"
+                f"Domain task: {self.task}{iface_note}{sibling_note}\n\n"
+                f"Functions ({len(worker_specs)}):\n{worker_list}"
+            )
+        else:
+            # Non-Python: contract describes raw content sections, not Python functions
+            system = (
+                f"You are a contract compiler for a multi-agent {_tgt_ext.upper()} content system.\n"
+                f"The workers will write raw {_tgt_ext.upper()} — NOT Python functions or wrappers.\n"
+                "Output a JSON array — one object per worker — and NOTHING ELSE. No prose, no fences.\n\n"
+                "Each object must have exactly these keys:\n"
+                f"  section_id : short identifier for this section/component (e.g. 'nav', 'hero', 'footer')\n"
+                f"  what       : 2-4 sentences describing exactly what raw {_tgt_ext.upper()} this worker must output. "
+                "Be specific: tag names, class names, IDs, content text, nesting structure. "
+                "State any class names or IDs that adjacent sections depend on.\n"
+                "  adjacent   : list of section_ids this worker's output must integrate with — "
+                "e.g. if this section uses a CSS class defined by another worker, name it here.\n"
+                "  forbidden  : list of strings — things this worker must NOT do. Always include:\n"
+                "    • 'wrap output in a Python function'\n"
+                "    • 'use placeholder text or TODOs'\n"
+                f"    • 'output anything other than valid {_tgt_ext.upper()}'\n\n"
+                "The array must have exactly as many entries as input workers, same order."
+            )
+            user = (
+                f"Target file: {_tgt}\n"
+                f"Domain: {self.domain}\n"
+                f"Domain task: {self.task}{iface_note}{_tech_note}\n\n"
+                f"Workers ({len(worker_specs)}):\n{worker_list}"
+            )
 
         def _minimal_contract(ws: dict, index: int) -> dict:
             """Fallback: build a minimal contract from the task text."""
-            task = ws["task"]
-            sig_m = re.search(r'(def \w+\((?:[^()]*|\[[^\[\]]*\])*\)\s*(?:->\s*[^\n:]+)?)', task)
-            sig = sig_m.group(1).strip() if sig_m else ""
-            fn_m = re.search(r'def (\w+)\s*\(', sig)
-            fn_name = fn_m.group(1) if fn_m else f"fn_{index+1}"
-            calls_m = re.search(r'[Cc]alls?:\s*\[([^\]]+)\]', task)
-            calls_list = [c.strip() for c in calls_m.group(1).split(",")] if calls_m else []
-            return {
-                "fn_name": fn_name,
-                "signature": sig,
-                "what": task,
-                "calls": {fn: "" for fn in calls_list},
-                "forbidden": [],
-            }
+            if _is_python:
+                task = ws["task"]
+                sig_m = re.search(r'(def \w+\((?:[^()]*|\[[^\[\]]*\])*\)\s*(?:->\s*[^\n:]+)?)', task)
+                sig = sig_m.group(1).strip() if sig_m else ""
+                fn_m = re.search(r'def (\w+)\s*\(', sig)
+                fn_name = fn_m.group(1) if fn_m else f"fn_{index+1}"
+                calls_m = re.search(r'[Cc]alls?:\s*\[([^\]]+)\]', task)
+                calls_list = [c.strip() for c in calls_m.group(1).split(",")] if calls_m else []
+                return {
+                    "fn_name": fn_name,
+                    "signature": sig,
+                    "what": task,
+                    "calls": {fn: "" for fn in calls_list},
+                    "forbidden": [],
+                }
+            else:
+                return {
+                    "section_id": f"section_{index+1}",
+                    "what": ws["task"],
+                    "adjacent": [],
+                    "forbidden": ["wrap output in a Python function", "use placeholder text or TODOs"],
+                }
 
         contracts: list[dict] = []
         try:
@@ -1505,44 +1620,74 @@ class AgentNode:
 
             else:
                 # ── GENERATE WORKER ───────────────────────────────────────────
+                # Determine target file type
+                _tgt = self._output_file or (self._output_files[0] if self._output_files else "")
+                _tgt_ext = self._lang or (pathlib.Path(_tgt).suffix.lstrip(".").lower() if _tgt else "py")
+                _tgt_ext = _tgt_ext or "py"
+                _is_python = _tgt_ext in ("py", "python")
+                _fence_lang = {
+                    "py": "python", "html": "html", "css": "css",
+                    "js": "javascript", "ts": "typescript", "sh": "bash",
+                    "md": "markdown", "json": "json", "yaml": "yaml", "rs": "rust",
+                }.get(_tgt_ext, _tgt_ext or "python")
+
                 if self._contract:
-                    # Contract JSON from _brief_workers — the primary path
-                    # calls dict may have been resolved with real manifest signatures by phase2
                     contract_json = json.dumps(self._contract, indent=2)
                     iface_line = f"\nINTERFACE CONTRACT:\n{self._interfaces}" if self._interfaces else ""
 
-                    # Build a callee cheat-sheet: every function in calls, annotated with call semantics
-                    calls = self._contract.get("calls", {})
-                    callee_lines = []
-                    for callee_fn, callee_sig in calls.items():
-                        if not callee_sig:
-                            # fall back to sibling_sigs if contract left it empty
-                            callee_sig = self._sibling_sigs.get(callee_fn, "")
-                        if callee_sig:
-                            returns_none = callee_sig.rstrip().endswith("None") or "-> None" in callee_sig
-                            note = "CALL AS STATEMENT — returns None, mutates in-place" if returns_none else "CALL AND USE RETURN VALUE"
-                            callee_lines.append(f"  {callee_sig}  # {note}")
-                    callee_ref = ("\n\nCALLEE REFERENCE — these functions are already in scope:\n"
-                                  + "\n".join(callee_lines)) if callee_lines else ""
+                    if _is_python:
+                        # Python path: callee cheat-sheet + strict signature contract
+                        calls = self._contract.get("calls", {})
+                        callee_lines = []
+                        for callee_fn, callee_sig in calls.items():
+                            if not callee_sig:
+                                callee_sig = self._sibling_sigs.get(callee_fn, "")
+                            if callee_sig:
+                                returns_none = callee_sig.rstrip().endswith("None") or "-> None" in callee_sig
+                                note = "CALL AS STATEMENT — returns None, mutates in-place" if returns_none else "CALL AND USE RETURN VALUE"
+                                callee_lines.append(f"  {callee_sig}  # {note}")
+                        callee_ref = ("\n\nCALLEE REFERENCE — these functions are already in scope:\n"
+                                      + "\n".join(callee_lines)) if callee_lines else ""
 
-                    system = (
-                        "You are a single-function code worker. "
-                        "Your contract is below as JSON. Every field is ABSOLUTE — no deviations.\n\n"
-                        f"{contract_json}"
-                        f"{callee_ref}"
-                        f"{iface_line}\n\n"
-                        "RULES:\n"
-                        "• Implement exactly fn_name with the exact signature shown.\n"
-                        "• Every function in 'calls' already exists in scope — call it by that exact name "
-                        "with the exact parameters shown. DO NOT reimplement it.\n"
-                        "• CRITICAL: If a callee is annotated '# CALL AS STATEMENT', call it as a bare "
-                        "statement — NEVER assign its result. E.g. `add_task(tasks, desc)` not `tasks = add_task(tasks, desc)`.\n"
-                        "• Do not violate any item in 'forbidden'.\n"
-                        "• CRITICAL: If your function needs to match triple backticks (e.g. markdown fence detection), "
-                        "NEVER write raw ``` inside a string literal — use '`' * 3 or chr(96) * 3 instead. "
-                        "Raw triple backticks truncate the output fence and corrupt your response.\n"
-                        "• Output ONE fenced python block: ```python\n<your function>\n```"
-                    )
+                        system = (
+                            "You are a single-function Python code worker. "
+                            "Your contract is below as JSON. Every field is ABSOLUTE — no deviations.\n\n"
+                            f"{contract_json}"
+                            f"{callee_ref}"
+                            f"{iface_line}\n\n"
+                            "RULES:\n"
+                            "• Implement exactly fn_name with the exact signature shown.\n"
+                            "• Every function in 'calls' already exists in scope — call it by that exact name. DO NOT reimplement it.\n"
+                            "• CRITICAL: If a callee is annotated '# CALL AS STATEMENT', call it as a bare "
+                            "statement — NEVER assign its result.\n"
+                            "• Do not violate any item in 'forbidden'.\n"
+                            "• CRITICAL: Never write raw ``` inside a string literal — use chr(96)*3 instead.\n"
+                            "• Output ONE fenced block: ```python\n<your function>\n```"
+                        )
+                    else:
+                        # Non-Python path: worker writes raw content, not a Python wrapper
+                        section_id = self._contract.get("section_id", "section")
+                        what = self._contract.get("what", self.task)
+                        adjacent = self._contract.get("adjacent", [])
+                        forbidden = self._contract.get("forbidden", [])
+                        adjacent_note = (f"\nThis section integrates with: {', '.join(adjacent)}" if adjacent else "")
+                        forbidden_note = ("\nFORBIDDEN:\n" + "\n".join(f"• {f}" for f in forbidden)) if forbidden else ""
+
+                        _tech_line = (f"\nTECH CONVENTIONS: {self._tech}" if self._tech else "")
+                        system = (
+                            f"You are a content worker writing raw {_tgt_ext.upper()} for a multi-agent project.\n"
+                            f"TARGET FILE: {_tgt}\n"
+                            f"YOUR SECTION: {section_id}\n\n"
+                            f"WHAT TO WRITE:\n{what}"
+                            f"{adjacent_note}"
+                            f"{iface_line}"
+                            f"{_tech_line}"
+                            f"{forbidden_note}\n\n"
+                            f"RULES:\n"
+                            f"• Output ONLY raw {_tgt_ext.upper()} — no Python functions, no wrappers, no explanations\n"
+                            f"• Write complete, valid {_tgt_ext.upper()} — no placeholders, no TODOs\n"
+                            f"• Output ONE fenced block: ```{_fence_lang}\n<your {_tgt_ext.upper()}>\n```"
+                        )
                 else:
                     # Fallback: no contract (simple tasks, non-project workers)
                     sig_m = _re.search(r'(def \w+\([^)]*\)\s*(?:->\s*[^\n:]+)?)', self.task)
@@ -1558,13 +1703,14 @@ class AgentNode:
 
                 # Determine target file type for correct fence instruction
                 _tgt = self._output_file or (self._output_files[0] if self._output_files else "")
-                _tgt_ext = pathlib.Path(_tgt).suffix.lstrip(".").lower() if _tgt else "py"
+                _tgt_ext = self._lang or (pathlib.Path(_tgt).suffix.lstrip(".").lower() if _tgt else "py")
+                _tgt_ext = _tgt_ext or "py"
                 _fence_lang = {
                     "py": "python", "html": "html", "css": "css",
                     "js": "javascript", "ts": "typescript", "sh": "bash",
                     "md": "markdown", "json": "json", "yaml": "yaml", "rs": "rust",
                 }.get(_tgt_ext, _tgt_ext or "python")
-                _is_python = _tgt_ext in ("py", "python", "")
+                _is_python = _tgt_ext in ("py", "python")
                 _file_type_note = (
                     f"TARGET FILE: {_tgt} ({_tgt_ext.upper()})\n"
                     f"Wrap your output in a ```{_fence_lang} ... ``` fence — NOT ```python unless the target IS a .py file.\n"
