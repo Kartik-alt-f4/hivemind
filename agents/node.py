@@ -289,6 +289,8 @@ For "complex":
     "route": "complex",
     "task_type": "<generate|debug>",
     "output_shape": "<single_file|multi_file|document|analysis>",
+    "output_file": "<filename.ext — for single_file only, e.g. index.html, game.py, report.md>",
+    "files": ["<for multi_file only — list every output filename, e.g. index.html, style.css>"],
     "file_owners": [
       {
         "domain": "short_label",
@@ -315,45 +317,50 @@ task_type rules:
                ALL file_owners. Never assign two workers to fix the same function.
 
 output_shape guide:
-  single_file  — all output assembles into one file (e.g. a chess game, a web page)
-  multi_file   — output is multiple distinct named files
+  single_file  — all output assembles into one file. Declare the target filename in "output_file".
+                 The file can be ANY type: .py, .html, .md, .js, .sh, etc.
+                 Examples: "index.html" for a webpage, "game.py" for a Python game,
+                 "report.md" for a document, "style.css" for a stylesheet.
+  multi_file   — output is multiple distinct named files. Declare them in "files" list.
+                 Examples: ["index.html", "style.css", "app.js"] for a web app.
   document     — prose output (report, README, guide, essay)
   analysis     — structured analysis/conclusions (no filler prose)
 
-Rules for "complex" code tasks:
+  CRITICAL: Derive the file type from what the task actually requires. A webpage needs .html,
+  a script needs the appropriate language extension, a config needs .json/.yaml, etc.
+  Never default to .py unless the task explicitly asks for Python.
+
+For single_file, add: "output_file": "filename.ext"
+For multi_file, add: "files": ["file1.ext", "file2.ext", ...]
+
+Rules for "complex" tasks:
   • Minimum 2 file_owners, maximum 6.
   • Each file_owner owns one logical subsystem and has 2-6 workers.
-  • EACH WORKER WRITES EXACTLY ONE FUNCTION — the task field must contain the exact def signature.
+  • EACH WORKER WRITES EXACTLY ONE UNIT OF OUTPUT — one function, one section, one component.
+    For code: the task field must contain the exact signature (def fn(...) -> type for Python,
+    or describe the component/section for HTML/CSS/JS/other).
   • Prefer MORE workers with SMALLER scope over fewer workers with larger scope.
-    A worker that writes ~10-30 lines is far more reliable than one writing 80+ lines.
-    Split generously: one function per worker, always.
-  • Function names must be unique across ALL workers in the ENTIRE plan — no duplicates AT ALL.
-    Before finalising the plan, scan every worker task and verify no function name appears twice.
-    If two domains need the same operation, one calls the other's function by name.
-  • All workers must use the exact types from the interfaces contract.
-  • Tell workers what functions from other workers they may call, INCLUDING the full signature and return semantics:
-    "Call get_piece_moves(board: list, file: int, rank: int) -> list[tuple]: returns list of valid moves."
-    "Call add_task(tasks: list[dict], description: str) -> None: mutates tasks in-place, returns nothing — call as statement."
-    NEVER write just a bare function name — always include the full def signature and state whether it returns a value or mutates in-place.
-  • One worker per file_owner must implement the entry point. Name it EXACTLY `main()` — always, for every project. The auto-assembler looks for `main()` to add the `if __name__ == '__main__'` block. Never name it run_game, start_app, or anything else.
-  • Any function that dispatches on 4+ cases (e.g. piece type switch) MUST be split:
-    one worker per case, plus one thin dispatcher worker that calls them by name.
-    NEVER assign a 6-case switch to a single worker — it will produce incomplete output.
+    A worker writing ~10-30 lines is far more reliable than one writing 80+ lines.
+  • Tell workers BOTH the target file type AND what other workers' outputs they may use:
+    For Python: "Call get_piece_moves(board: list, ...) -> list[tuple]: returns list of valid moves."
+    For HTML/CSS/JS: "This section goes inside <main>. Use class names defined in style.css."
+    NEVER write just a bare name — always describe the interface and calling convention.
+  • Workers must wrap output in the correct fence for their file type:
+    Python → ```python, HTML → ```html, CSS → ```css, JS → ```javascript, etc.
+  • For Python single_file: one worker implements the entry point named exactly `main()`.
+    For non-Python output: no main() required — derive the appropriate entry point from the format.
+  • Any component that handles 4+ distinct cases MUST be split across workers.
   • Each file_owner must list domain names it depends on in `depends_on` (empty list if independent).
-    If domain B needs types/functions from domain A, B must list A in depends_on.
-    Order workers so dependencies come first (independent domains first).
   • file_owners run in parallel; workers within each file_owner run in parallel.
-  • For single_file output: the assembly agent stitches all worker functions into one file.
+  • For single_file: all worker outputs are concatenated in dependency order into one file.
+  • For multi_file: each file_owner is responsible for one file; workers contribute sections to it.
 
-Worker model_class assignment — choose based on function complexity:
-  "worker"  — simple, well-defined functions: data init, simple lookups, parsing,
-               short math, rendering. Expected output: ~10-30 lines.
-               Examples: initialize_board, parse_move_input, find_king, render_board.
-  "analyst" — complex functions requiring deep logic, multiple control paths, or
-               coordination across many rules. Expected output: 40-100+ lines.
-               Examples: get_piece_moves (all piece types), apply_move (castling+en passant+promotion),
-               get_legal_moves (filter + simulate), run_game / main (full loop wiring everything).
-  Rule: if the function must handle 3+ distinct cases or call 3+ other functions, use "analyst".
+Worker model_class assignment — choose based on complexity:
+  "worker"  — simple, well-defined units: data init, lookups, parsing, short sections.
+               Expected output: ~10-30 lines.
+  "analyst" — complex units requiring deep logic, multiple control paths, or coordination.
+               Expected output: 40-100+ lines.
+  Rule: if the unit must handle 3+ distinct cases or coordinate 3+ other units, use "analyst".
 """
 
 
@@ -782,6 +789,8 @@ class AgentNode:
     _source_file: str = ""         # full source content for debug tasks
     _contract: dict = field(default_factory=dict)  # structured worker contract from _brief_workers
     _sibling_sigs: dict = field(default_factory=dict)  # {fn_name: signature} from all sibling domains
+    _output_file: str = ""         # target filename for single_file (e.g. "index.html")
+    _output_files: list[str] = field(default_factory=list)  # target filenames for multi_file
 
     def __post_init__(self):
         _agent_registry[self.agent_id] = self
@@ -880,6 +889,8 @@ class AgentNode:
         self.output_shape = _safe_output_shape(plan.get("output_shape", "document"))
         self._interfaces = plan.get("interfaces", "") or ""
         self._task_type = plan.get("task_type", "generate")
+        self._output_file = plan.get("output_file", "") or ""
+        self._output_files = plan.get("files", []) or []
 
         # For debug tasks: load source file from path mentioned in the task
         if self._task_type == "debug":
@@ -957,6 +968,8 @@ class AgentNode:
                 _task_type=self._task_type,
                 _source_file=self._source_file,
                 _sibling_sigs=_all_sigs,
+                _output_file=self._output_file,
+                _output_files=self._output_files,
             )
             for i, fo in enumerate(file_owners)
         ]
@@ -1001,8 +1014,13 @@ class AgentNode:
         else:
             final_code = "\n\n".join(sections)
 
-        # Auto-append entrypoint if a main fn exists but __name__ guard is missing
-        if (self._task_type != "debug"
+        # Determine target file extension from plan
+        _target_file = self._output_file or (self._output_files[0] if self._output_files else "")
+        _target_ext = pathlib.Path(_target_file).suffix.lstrip(".").lower() if _target_file else "py"
+
+        # Auto-append __main__ entrypoint only for Python output
+        if (_target_ext == "py"
+                and self._task_type != "debug"
                 and "if __name__" not in final_code):
             _main_m = re.search(r'^def (main(?:_\w+)?|run_game|run_app|game_loop|start_game|start_app)\s*\(', final_code, re.MULTILINE)
             if _main_m:
@@ -1011,10 +1029,17 @@ class AgentNode:
 
         self.result = final_code
 
-        # Write assembled code directly to output_dir (no fenced wrapper in v3)
+        # Write assembled output to output_dir using the orchestrator-declared filename
         if self.output_dir and final_code.strip():
-            slug = re.sub(r"[^a-z0-9]+", "_", self.root_task.lower())[:48].strip("_")
-            out_path = pathlib.Path(self.output_dir) / f"{slug}.py"
+            if self._output_file:
+                out_path = pathlib.Path(self.output_dir) / self._output_file
+            elif self._output_files:
+                # multi_file: write combined result under first filename as fallback
+                out_path = pathlib.Path(self.output_dir) / self._output_files[0]
+            else:
+                slug = re.sub(r"[^a-z0-9]+", "_", self.root_task.lower())[:48].strip("_")
+                out_path = pathlib.Path(self.output_dir) / f"{slug}.py"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(final_code)
             _debug_log(f"[{self.task_id}] wrote final output: {out_path} ({len(final_code)} bytes)")
 
@@ -1092,6 +1117,8 @@ class AgentNode:
                 _source_file=self._source_file,
                 _contract=ws.get("contract", {}),
                 _sibling_sigs=self._sibling_sigs,
+                _output_file=self._output_file,
+                _output_files=self._output_files,
             )
 
         # ── Phase 1: fire independent workers immediately ──────────────────────
@@ -1529,21 +1556,40 @@ class AgentNode:
                         contract_lines += ["CONTRACT:", self._interfaces]
                     system = "\n".join(l for l in contract_lines if l)
 
+                # Determine target file type for correct fence instruction
+                _tgt = self._output_file or (self._output_files[0] if self._output_files else "")
+                _tgt_ext = pathlib.Path(_tgt).suffix.lstrip(".").lower() if _tgt else "py"
+                _fence_lang = {
+                    "py": "python", "html": "html", "css": "css",
+                    "js": "javascript", "ts": "typescript", "sh": "bash",
+                    "md": "markdown", "json": "json", "yaml": "yaml", "rs": "rust",
+                }.get(_tgt_ext, _tgt_ext or "python")
+                _is_python = _tgt_ext in ("py", "python", "")
+                _file_type_note = (
+                    f"TARGET FILE: {_tgt} ({_tgt_ext.upper()})\n"
+                    f"Wrap your output in a ```{_fence_lang} ... ``` fence — NOT ```python unless the target IS a .py file.\n"
+                ) if _tgt else ""
+
                 worker_scope = (
-                    "YOU ARE A SINGLE-FUNCTION WORKER. Implement exactly the one function in your contract.\n\n"
-                    "RULES:\n"
-                    "• Write ONLY that function — def line, body, stdlib imports only\n"
-                    "• Complete implementation — no pass, no ..., no placeholders\n"
-                    "• Do NOT write a second function, class, main block, or example usage\n"
-                    "• Do NOT reimplement functions listed in 'calls' — call them by exact name\n"
-                    "• Nested helpers go INSIDE your function as nested defs\n"
-                    "• Do NOT import project functions — they are already in scope\n"
-                    "• CRITICAL: If a callee's signature ends in '-> None', it mutates in-place and "
-                    "returns nothing — call it as a statement, NEVER assign its result (e.g. 'fn(x)' not 'x = fn(x)')\n"
-                    "• CRITICAL: If your function needs to check for triple backticks (e.g. markdown fences), "
-                    "NEVER write raw ``` in a string literal — use '`' * 3 or chr(96) * 3 instead. "
-                    "Raw triple backticks inside your code will break the output fence and truncate your response.\n"
-                    "• Wrap output in ONE fenced block: ```python\n<your function>\n```"
+                    "YOU ARE A SINGLE-UNIT WORKER. Implement exactly the one component in your contract.\n\n"
+                    + (_file_type_note)
+                    + "RULES:\n"
+                    + ("• Write ONLY that function — def line, body, stdlib imports only\n"
+                       "• Complete implementation — no pass, no ..., no placeholders\n"
+                       "• Do NOT write a second function, class, main block, or example usage\n"
+                       "• Do NOT reimplement functions listed in 'calls' — call them by exact name\n"
+                       "• Nested helpers go INSIDE your function as nested defs\n"
+                       "• Do NOT import project functions — they are already in scope\n"
+                       "• CRITICAL: If a callee's signature ends in '-> None', it mutates in-place and "
+                       "returns nothing — call it as a statement, NEVER assign its result\n"
+                       if _is_python else
+                       "• Write ONLY your assigned section/component — no placeholders\n"
+                       "• Complete, valid output only — no TODOs, no ellipsis\n"
+                       "• Reference other components by the names/classes defined in the interfaces\n"
+                    )
+                    + "• CRITICAL: If your output needs to reference triple backticks, "
+                    "use '`' * 3 or chr(96) * 3 — never write raw ``` inside your output.\n"
+                    f"• Wrap output in ONE fenced block: ```{_fence_lang}\n<your output>\n```"
                 )
         else:
             system = (
