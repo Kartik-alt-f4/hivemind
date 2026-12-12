@@ -155,6 +155,11 @@ def _base() -> str:
     return f"http://127.0.0.1:{_port()}"
 
 
+def covers(loaded: Optional[str], target: str) -> bool:
+    """Can the loaded role do `target`'s job well enough to skip a reload?"""
+    return target in _COVERS.get(loaded or "", set())
+
+
 def resolve_role(role: str, models: dict[str, LocalModel]) -> str:
     for r in _FALLBACK[role]:
         if r in models:

@@ -136,6 +136,22 @@ python tests/test_local_router.py       # routing logic, no GPU needed
 
 Server endpoints: `GET /local`, `POST /route {task}`, `POST /route/choice {id, choice}`, `POST /local/switch {role}`, `POST /local/stop`.
 
+### Router service (any app, not just `hm`)
+
+`router_server.py` puts the same routing behind one OpenAI-compatible endpoint, so the AI hub, dnd-engine or plain `curl` can use the local models too. It uses only the standard library, so it runs without HiveMind's packages.
+
+```bash
+python3 router_server.py        # http://127.0.0.1:8100/v1  (ROUTER_PORT); reads ~/.config/hivemind/.env
+```
+
+- `model`: `auto` (the router decides), `light` / `heavy` / `code` (force one), `loaded` (whatever is loaded, never swap). A `/heavy`-style prefix on the last user message works too and is stripped before the model sees it.
+- A plain API client can't show a switch prompt, so when the router would rather swap models it answers with the loaded one and puts a one-line note first: `[router: Qwen3.6-35B-A3B would suit this better (pasted email thread) — resend with /heavy to switch (~10 s reload)]`. Set `ROUTER_ASK=switch` to swap instead. Nothing loaded → it loads the best model.
+- `X-Router-Model` / `-Role` / `-Action` / `-Reason` response headers say what answered and why. Streaming and non-streaming both work.
+- It owns the GPU: decisions and loads are serialised, and a request in flight blocks swaps. Apps that can ask the user use `POST /route` (decision only), `/route/choice`, `/switch {role}`, `/stop`.
+- **HiveMind through it:** set `LOCAL_ROUTER_URL=http://127.0.0.1:8100`, point `CLASS_LOCAL_BASE_URL` at `http://127.0.0.1:8100/v1` with `CLASS_LOCAL_MODEL=loaded`. `hm` still routes and asks before each task (relayed to the service), and the agent tree's many calls never trigger a swap mid-task.
+
+Measured (RTX 3050 Ti): email answer incl. a cold load of the light model 8.8 s; pasted thread on the loaded heavy model 5.9 s direct vs 27 s through HiveMind's agent tree.
+
 ---
 
 ## Tuning
@@ -197,6 +213,7 @@ Read this before starting new work — it's the north star for what's actually b
 ### Added (2026-12-11 session)
 
 - [x] **Local model router** (`core/local_router.py`, `/route` + `/local/*` endpoints, `hm --route`, `/light` `/heavy` `/code` `/fast` overrides) — see Local Models above. Tested: routing-logic suite (`tests/test_local_router.py`), plus live loads/switches on an RTX 3050 Ti (4 GB).
+- [x] **Router service** (`router_server.py`, `tests/test_router_server.py`) — the router as an OpenAI-compatible endpoint for any app; HiveMind relays to it when `LOCAL_ROUTER_URL` is set.
 - [x] **Per-provider HTTP timeout** (`CLASS_<NAME>_TIMEOUT`, default unchanged at 60 s) — local models answering a full-length request at 12-20 tok/s blew through the old hardcoded 60 s.
 
 ### Open — prioritized, in the order we work on them (2026-09-24 design review)

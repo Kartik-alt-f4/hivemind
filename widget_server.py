@@ -130,7 +130,7 @@ async def health():
         # dedupes keys shared across CLASS_ blocks; see its docstring for why
         # that matters). Includes tokens_today / daily_limit / daily_exhausted.
         key_health = pool.key_table()
-        local = await asyncio.to_thread(local_router.status) if local_router.enabled() else None
+        local = await _local_status() if local_router.enabled() else None
         return {"ok": True, "providers": providers, "tokens": METER.snapshot(), "key_health": key_health,
                 "local": local}
     except Exception as e:
@@ -157,10 +157,28 @@ async def sudo_input(body: dict):
 
 _active_tasks = 0   # tasks running now — a switch would pull the model out from under them
 
+# With LOCAL_ROUTER_URL set (router_server.py running), that service owns the
+# GPU: every app's requests go through it, so it alone knows what is in
+# flight. These endpoints then just relay to it instead of loading models here.
+_ROUTER_URL = os.environ.get("LOCAL_ROUTER_URL", "").strip().rstrip("/")
+
+
+async def _router(method: str, path: str, body: dict | None = None) -> dict:
+    import httpx
+    async with httpx.AsyncClient(timeout=None) as client:
+        resp = await client.request(method, _ROUTER_URL + path, json=body)
+        return resp.json()
+
+
+async def _local_status() -> dict:
+    if _ROUTER_URL:
+        return await _router("GET", "/health")
+    return await asyncio.to_thread(local_router.status)
+
 
 @app.get("/local")
 async def local_status():
-    return await asyncio.to_thread(local_router.status)
+    return await _local_status()
 
 
 @app.post("/route")
@@ -168,12 +186,16 @@ async def route(body: dict):
     task = (body.get("task") or "").strip()
     if not local_router.enabled():
         return {"enabled": False, "task": task}
+    if _ROUTER_URL:
+        return await _router("POST", "/route", {"task": task})
     d = await asyncio.to_thread(local_router.decide, task, busy=_active_tasks > 0)
     return {"enabled": True, **d.to_dict()}
 
 
 @app.post("/route/choice")
 async def route_choice(body: dict):
+    if _ROUTER_URL:
+        return await _router("POST", "/route/choice", body)
     local_router.record_choice(str(body.get("id", "")), str(body.get("choice", "")))
     return {"ok": True}
 
@@ -185,6 +207,8 @@ async def local_switch(body: dict):
         return {"ok": False, "error": f"role must be one of {', '.join(local_router.ROLES)}"}
     if _active_tasks > 0:
         return {"ok": False, "error": f"{_active_tasks} task(s) still running on the loaded model"}
+    if _ROUTER_URL:
+        return await _router("POST", "/switch", {"role": role})
     return await asyncio.to_thread(local_router.switch, role)
 
 
@@ -192,6 +216,8 @@ async def local_switch(body: dict):
 async def local_stop():
     if _active_tasks > 0:
         return {"ok": False, "error": f"{_active_tasks} task(s) still running on the loaded model"}
+    if _ROUTER_URL:
+        return await _router("POST", "/stop")
     return await asyncio.to_thread(local_router.stop)
 
 # ── Core task runner ──────────────────────────────────────────────────────────
