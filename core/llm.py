@@ -22,6 +22,13 @@ MAX_RETRIES = 6
 RETRY_DELAY = 1.0
 
 
+def _estimate_tokens(*texts: str) -> int:
+    """Rough token estimate (words * 1.3) — only used when a provider's
+    response omits `usage` (some OpenAI-compatible endpoints don't send it)."""
+    words = sum(len(t.split()) for t in texts if t)
+    return max(1, int(words * 1.3))
+
+
 async def chat(
     messages: list[dict],
     system: str = "",
@@ -67,10 +74,18 @@ async def chat(
         if not pinned_tried:
             p = pinned
             pinned_tried = True
-            api_key = p.best_key() or p.api_keys[0]
+            api_key = p.best_key()
+            if api_key is None:
+                # Every key on the pinned provider is rate-limited or over its
+                # daily cap — never fall back to an unavailable key, re-pick instead.
+                provider = None
+                continue
         elif provider is not None:
             p = provider
-            api_key = p.best_key() or p.api_keys[0]
+            api_key = p.best_key()
+            if api_key is None:
+                provider = None
+                continue
         else:
             if not pool.any_available():
                 raise AllProvidersExhausted(
@@ -143,7 +158,20 @@ async def chat(
                 print(f"\033[2m[llm] {p.name} empty response — falling back\033[0m", file=sys.stderr)
                 provider = None
                 continue
-            api_key.calls += 1
+
+            # Attribute this call's actual usage to the ONE key that served it —
+            # never guessed, never split across sources that weren't touched.
+            reported = (data.get("usage") or {}).get("total_tokens")
+            call_tokens = reported if isinstance(reported, int) else _estimate_tokens(
+                " ".join(m.get("content", "") for m in payload["messages"]), content
+            )
+            api_key.add_usage(call_tokens)
+            if api_key.daily_exhausted():
+                print(
+                    f"\033[2m[llm] {p.name} key …{api_key.value[-6:]} hit its daily cap "
+                    f"({api_key.daily_tokens}/{api_key.daily_limit} tokens) — resets 00:00 EST\033[0m",
+                    file=sys.stderr,
+                )
             return content
 
         except AllProvidersExhausted:

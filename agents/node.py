@@ -76,8 +76,9 @@ class OutputShape(Enum):
 
 
 # ── Registry ──────────────────────────────────────────────────────────────────
+# Per-task agent registries live on AgentNode.registry now, not as a module
+# global — see the field docstring on AgentNode.registry and __post_init__.
 
-_agent_registry: dict[str, "AgentNode"] = {}
 MAX_TOTAL_AGENTS = 40
 
 
@@ -140,6 +141,28 @@ _ALLOWED_EXTS = {
 _TASK_PATH_RE = re.compile(r"(?:^|\s)(~[^\s]*\.[a-zA-Z0-9]+|/[^\s]*\.[a-zA-Z0-9]+)")
 
 
+def _confine_to_output_dir(path: pathlib.Path, output_dir: pathlib.Path) -> pathlib.Path:
+    """
+    Never let a write land outside output_dir — including a path that came
+    from the user's OWN task text (debug mode's "fix this file" reference) or
+    the orchestrator's plan echoing that same absolute path back as
+    output_file. If path is already inside output_dir, leave it alone
+    (this is what makes "run hm from the same directory as the file you're
+    debugging" still overwrite it in place, with no special-casing needed).
+    Otherwise redirect to output_dir using just the basename — debug mode
+    then never silently overwrites a file outside the directory the user
+    pointed it at; the fixed version lands in output_dir for review instead.
+    """
+    output_dir = output_dir.resolve()
+    if path.is_absolute():
+        try:
+            path.resolve().relative_to(output_dir)
+            return path
+        except ValueError:
+            return output_dir / path.name
+    return output_dir / path
+
+
 def _resolve_fname(fname: str, output_dir: pathlib.Path) -> pathlib.Path | None:
     fname = fname.strip().lstrip("#").strip()
     if "." not in fname:
@@ -149,8 +172,13 @@ def _resolve_fname(fname: str, output_dir: pathlib.Path) -> pathlib.Path | None:
         return None
     p = pathlib.Path(fname).expanduser()
     if p.is_absolute():
-        return p
-    if " " in fname and not fname.startswith("/") and not fname.startswith("~"):
+        # Never trust an absolute path declared by a WORKER inside a fenced
+        # code block — that's a filename the model chose, not something the
+        # user typed. Confine to output_dir so a hallucinated or confused
+        # ```python /etc/foo.py``` block can't write outside the intended
+        # output directory (see _confine_to_output_dir).
+        return _confine_to_output_dir(p, output_dir)
+    if " " in fname:
         return None
     return output_dir / fname
 
@@ -158,6 +186,12 @@ def _resolve_fname(fname: str, output_dir: pathlib.Path) -> pathlib.Path | None:
 def _extract_and_write_files(result: str, output_dir: pathlib.Path,
                               root_task: str,
                               explicit_path: pathlib.Path | None = None) -> list[pathlib.Path]:
+    # explicit_path comes from the USER's own task text (_TASK_PATH_RE), which
+    # is a more trustworthy source than a worker-declared filename — but it's
+    # still confined here rather than honored blindly, so a debug/reference
+    # task never writes outside the directory the caller pointed it at.
+    if explicit_path is not None:
+        explicit_path = _confine_to_output_dir(explicit_path, output_dir)
     written: list[pathlib.Path] = []
     seen: set[pathlib.Path] = set()
 
@@ -263,8 +297,17 @@ Reply with valid JSON ONLY — no preamble, no explanation.
 
 Classification rules:
   "simple"     — The work itself can be done in one short pass by a single agent.
-                 Examples: Q&A, explanations, fixing a function, short essays,
-                 a quick utility script (< ~80 lines), conversation, summaries.
+                 Examples: Q&A, explanations, fixing a function shown INLINE in
+                 the task text, short essays, a quick utility script (< ~80
+                 lines), conversation, summaries.
+                 NEVER "simple" when the task references an existing file by
+                 path (e.g. "/path/to/x.py", "~/project/app.js") and asks to
+                 fix/debug/patch it — route those as "complex" with
+                 task_type "debug" below, even for a single obvious one-line
+                 bug. "simple" can only ever produce a chat reply; it never
+                 reads or writes a file. Routing a real file fix there means
+                 nothing on disk ever changes, no matter how good the answer
+                 sounds.
   "ambiguous"  — The task is unclear, missing critical info, or could mean very
                  different things. Ask ONE clarifying question.
   "complex"    — The work has genuinely independent subsystems or sections that
@@ -272,7 +315,8 @@ Classification rules:
                  the final output is one file or many.
                  Examples: games (board, rules, UI, game loop are independent),
                  compilers/interpreters, multi-section documents, full web apps,
-                 any program whose subsystems can be built and tested in isolation.
+                 any program whose subsystems can be built and tested in isolation,
+                 and ANY fix/debug request that names an existing file by path.
 
   CRITICAL: "output is one file" does NOT mean simple. A chess engine, a web
   server, a language interpreter — these are complex even in one file because
@@ -309,7 +353,11 @@ For "complex":
 
 task_type:
   "generate" — build from scratch (default)
-  "debug"    — fix bugs in an existing file. Each worker fixes ONE function. No duplicates across file_owners.
+  "debug"    — fix bugs in an existing file referenced by path. Each worker
+               fixes ONE function, named with its exact "def name(...)"
+               signature so the worker gets shown the real broken code — not
+               a vague description. No duplicates across file_owners. This is
+               the ONLY route that actually reads and writes the file back.
 
 output_shape:
   single_file — one output file. Set output_file.
@@ -467,14 +515,17 @@ async def _orchestrate(task: str) -> dict:
         result["interfaces"] = result["interfaces"][:400]
         _debug_log("[orchestrate] interfaces field trimmed to 400 chars")
 
-    # Debug mode: enforce one worker per function — drop duplicates across all file_owners
+    # Debug mode: enforce one worker per function — drop duplicates across all file_owners.
+    # Language-aware per file_owner's own declared "lang" (was hardcoded to
+    # Python's "def name(" — a non-Python file_owner's workers were never
+    # deduped against each other at all).
     if result.get("task_type") == "debug" and result.get("file_owners"):
         seen_fns: set[str] = set()
         for fo in result["file_owners"]:
+            _fo_lang = (fo.get("lang") or "python").lower()
             deduped = []
             for w in fo.get("workers", []):
-                fn_m = re.search(r'def (\w+)\s*\(', w.get("task", ""))
-                fn_name = fn_m.group(1) if fn_m else None
+                fn_name = _debug_unit_name(_fo_lang, w.get("task", ""))
                 if fn_name and fn_name in seen_fns:
                     _debug_log(f"[orchestrate] debug dedup: dropping duplicate worker for {fn_name}")
                     continue
@@ -642,6 +693,114 @@ def _extract_signature(code: str) -> str:
     return ""
 
 
+# ── Debug mode: language-aware unit matching ──────────────────────────────────
+# Debug mode used to assume every target file was Python (`def name(` was the
+# only pattern ever matched, everywhere: worker prompts, cross-domain dedup,
+# and splice-back). For any other language the section never matched, so the
+# fix silently no-op'd — the source came back byte-for-byte unchanged while
+# the caller still reported "Files written: ✓". These helpers give JS/TS/CSS
+# their own unit boundary (a JS/TS `function name() { ... }`, a CSS
+# `selector { ... }`) instead of just Python's `def name(...):`.
+
+def _find_brace_block(source: str, start_idx: int) -> Optional[int]:
+    """
+    From start_idx, find the index just after the '}' matching the next '{'
+    at or after start_idx — tracking nesting depth and skipping over string/
+    template literals and comments so a brace inside one of those doesn't
+    miscount. Returns None if no '{' is found or braces never balance.
+    """
+    i = source.find("{", start_idx)
+    if i == -1:
+        return None
+    depth = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch in "'\"`":
+            quote = ch
+            i += 1
+            while i < n and source[i] != quote:
+                if source[i] == "\\":
+                    i += 1
+                i += 1
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            nl = source.find("\n", i)
+            i = nl if nl != -1 else n
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            end = source.find("*/", i + 2)
+            i = end + 2 if end != -1 else n
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _debug_unit_name(lang: str, text: str) -> Optional[str]:
+    """Find the name of the fixable unit (function/rule) this language uses,
+    from either a worker's fixed-code output or a task description."""
+    lang = (lang or "python").lower()
+    if lang in ("js", "javascript", "ts", "typescript"):
+        m = re.search(r'function\s+(\w+)\s*\(', text)
+    elif lang == "css":
+        m = re.search(r'([.#]?[\w-]+)\s*\{', text)
+    else:
+        m = re.search(r'^def (\w+)\s*\(', text, re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def _debug_unit_name_from_task(lang: str, task: str, source: str) -> Optional[str]:
+    """
+    Best-effort name resolution for a debug worker's task description. Tries
+    an explicit definition-shaped mention first (how Python worker tasks are
+    written per the classify system prompt — "include def signature"), then
+    falls back to cross-referencing any quoted/backticked identifier in the
+    task text against real definitions in the source — non-Python task
+    descriptions aren't guaranteed to include a literal signature (the
+    classify prompt tells those domains to "describe the element/rule/block"
+    instead).
+    """
+    name = _debug_unit_name(lang, task)
+    if name:
+        return name
+    for m in re.finditer(r'[`\'"]([A-Za-z_]\w*)[`\'"]', task):
+        candidate = m.group(1)
+        if _debug_unit_span(lang, source, candidate):
+            return candidate
+    return None
+
+
+def _debug_unit_span(lang: str, source: str, name: str) -> Optional[tuple[int, int]]:
+    """Find (start, end) character offsets of the named unit inside source."""
+    lang = (lang or "python").lower()
+    if lang in ("js", "javascript", "ts", "typescript"):
+        m = re.search(rf'function\s+{re.escape(name)}\s*\(', source)
+        if not m:
+            return None
+        end = _find_brace_block(source, m.start())
+        return (m.start(), end) if end is not None else None
+    elif lang == "css":
+        m = re.search(rf'{re.escape(name)}\s*\{{', source)
+        if not m:
+            return None
+        end = _find_brace_block(source, m.start())
+        return (m.start(), end) if end is not None else None
+    else:
+        pattern = re.compile(
+            rf'^(def {re.escape(name)}\s*\(.*?)(?=\n^(?:def |class )|\Z)',
+            re.DOTALL | re.MULTILINE,
+        )
+        m = pattern.search(source)
+        return (m.start(), m.end()) if m else None
+
+
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 def _dedup_top_level_fns(source: str) -> str:
@@ -781,6 +940,18 @@ class AgentNode:
     task_id: str = ""
     root_task: str = ""
 
+    # Per-RUN agent registry (not a module-level global — see __post_init__).
+    # A bare module global here meant two concurrent tasks on the same
+    # widget_server.py process would `.clear()` the SAME dict at task start,
+    # wiping out whichever task was still mid-flight, and silently defeating
+    # MAX_TOTAL_AGENTS for it (its already-registered children become
+    # invisible to _budget(), so it can spawn a full new budget's worth on
+    # top of them). Left None here and lazily created per root task in
+    # __post_init__; every child must be constructed with registry=self.registry
+    # so the whole tree for ONE task shares ONE dict, isolated from every
+    # other task on the same process.
+    registry: Optional[dict] = None
+
     status: AgentStatus = AgentStatus.PENDING
     children: list["AgentNode"] = field(default_factory=list)
     result: str = ""
@@ -802,6 +973,7 @@ class AgentNode:
     output_dir: Optional[pathlib.Path] = None
     sudo_callback: Optional[Callable] = None
     on_shell_run: Optional[Callable] = None
+    allow_shell: bool = False   # ##RUN## commands are refused unless explicitly opted into
     files_written: list[pathlib.Path] = field(default_factory=list)
 
     # Transient: worker spec dicts passed from orchestrator to file_owner at construction.
@@ -819,7 +991,13 @@ class AgentNode:
     _tech: str = ""                # binding conventions declared by orchestrator for this domain
 
     def __post_init__(self):
-        _agent_registry[self.agent_id] = self
+        if self.registry is None:
+            # No registry passed in — this is a fresh root task, not a child
+            # (children are always constructed with registry=self.registry
+            # by their parent). Starting a brand new dict here, per task,
+            # is what gives each task's whole tree an isolated agent count.
+            self.registry = {}
+        self.registry[self.agent_id] = self
         self.task_id = _make_task_id(self.parent_id, self.child_index)
         if not self.root_task:
             self.root_task = self.task
@@ -835,7 +1013,7 @@ class AgentNode:
         return end - self.started_at
 
     def _budget(self) -> int:
-        return MAX_TOTAL_AGENTS - len(_agent_registry)
+        return MAX_TOTAL_AGENTS - len(self.registry)
 
     # ── Public entry point ────────────────────────────────────────────────────
 
@@ -882,6 +1060,31 @@ class AgentNode:
             plan = await _orchestrate(self.task)
 
         route = plan.get("route", "simple")
+
+        if route == "simple" and _TASK_PATH_RE.search(self.task):
+            # Defensive safety net: _CLASSIFY_SYSTEM tells the model to never
+            # route a file-referencing fix request as "simple", but LLMs don't
+            # always comply. "simple" structurally cannot read or write a file
+            # at all (is_project / file IO only exist in the complex route
+            # below) — silently honoring it here would repeat exactly the
+            # silent-no-op bug this override exists to close. Force a minimal
+            # complex+debug plan so the file actually gets read and patched,
+            # even without a precisely-identified target function.
+            _debug_log(f"[{self.task_id}] route override: simple->complex+debug (task references a file path)")
+            route = "complex"
+            plan = {
+                "route": "complex",
+                "task_type": "debug",
+                "output_shape": "single_file",
+                "file_owners": [{
+                    "domain": "fix",
+                    "task": self.task,
+                    "lang": "",
+                    "tech": "",
+                    "depends_on": [],
+                    "workers": [{"task": self.task, "model_class": "analyst"}],
+                }],
+            }
 
         if route == "ambiguous":
             self.result = plan.get("clarification", "Could you clarify what you mean?")
@@ -930,7 +1133,12 @@ class AgentNode:
                     _debug_log(f"[{self.task_id}] debug mode: could not load source: {e}")
 
         self.is_project = self.output_shape in (OutputShape.SINGLE_FILE, OutputShape.MULTI_FILE)
-        if not self.is_project:
+        if not self.is_project and self._task_type == "debug":
+            # Only a genuine debug/fix-existing-file task gets the path-mention
+            # fallback. A document/analysis task that merely REFERENCES a file
+            # for context (e.g. "summarize the findings in ~/reports/q3.md")
+            # must never be treated as a file-write target just because a
+            # path-shaped substring appears somewhere in the task text.
             self.is_project = bool(_TASK_PATH_RE.search(self.root_task))
 
         self.workspace_path = _workspace_path(
@@ -975,6 +1183,7 @@ class AgentNode:
                 parent_id=self.task_id,
                 child_index=i,
                 root_task=self.root_task,
+                registry=self.registry,
                 role=AgentRole.FILE_OWNER,
                 # file_owners plan with ANALYST (downward-light)
                 model_class=ModelClass.ANALYST,
@@ -987,6 +1196,7 @@ class AgentNode:
                 output_dir=self.output_dir,
                 sudo_callback=self.sudo_callback,
                 on_shell_run=self.on_shell_run,
+                allow_shell=self.allow_shell,
                 # carry worker specs so file_owner can spawn them
                 _worker_specs=fo.get("workers", []),
                 _interfaces=self._interfaces,
@@ -1032,19 +1242,42 @@ class AgentNode:
 
         ordered = _topo_sort(self.children)
         sections = []
+        raw_sections = []
         for owner in ordered:
             if owner.result and owner.result.strip():
                 sections.append(f"# ══ {owner.domain} ══\n{owner.result.strip()}")
-
-        if self._task_type == "debug" and self._source_file:
-            # Debug mode: splice fixed functions back into the source file
-            final_code = self._splice_debug_fixes(sections)
-        else:
-            final_code = "\n\n".join(sections)
+                raw_sections.append(owner.result.strip())
 
         # Determine target file extension from plan
         _target_file = self._output_file or (self._output_files[0] if self._output_files else "")
         _target_ext = pathlib.Path(_target_file).suffix.lstrip(".").lower() if _target_file else "py"
+
+        if self._task_type == "debug" and self._source_file:
+            # Debug mode: splice fixed functions back into the source file.
+            # Uses raw_sections (no "# == domain ==" header) — that header is
+            # meant for generate-mode's human-readable concatenated view.
+            # Debug-mode file_owner results are typically raw/unfenced (bin
+            # files store plain code), so _extract_content_for_bin's no-fence
+            # fallback returns its input verbatim — feeding it the headered
+            # `sections` would splice/append that stray "#"-comment header
+            # straight into the source, which is invalid syntax in
+            # non-Python targets (JS has no "#" comment syntax at all).
+            final_code = self._splice_debug_fixes(raw_sections)
+        else:
+            final_code = "\n\n".join(sections)
+            if _target_ext in ("py", "python", ""):
+                # Safety net against fn_name collisions ACROSS domains (e.g. two
+                # file_owners both falling back to _minimal_contract's generic
+                # naming — see the domain-scoping fix there). This plain
+                # concatenation has no other dedup pass; without this, a later
+                # domain's same-named function silently shadows an earlier
+                # domain's at Python load time with no error at all. Debug mode
+                # already gets this via _splice_debug_fixes — generate mode needs
+                # it too, since duplicates can originate from either mode.
+                _deduped = _dedup_top_level_fns(final_code)
+                if _deduped != final_code:
+                    _debug_log(f"[{self.task_id}] cross-domain dedup: removed shadowed duplicate top-level function(s)")
+                final_code = _deduped
 
         # Auto-append __main__ entrypoint only for Python output
         if (_target_ext == "py"
@@ -1057,21 +1290,37 @@ class AgentNode:
 
         self.result = final_code
 
-        # Write assembled output to output_dir using the orchestrator-declared filename
-        if self.output_dir and final_code.strip():
+        # Write assembled output to output_dir using the orchestrator-declared filename.
+        # Gated on is_project — a document/analysis result is a chat answer, not a
+        # file artifact (matches the "only for project tasks, not Q&A/prose" intent
+        # already stated in run()'s own post-processing below). Without this gate,
+        # any complex+document/analysis task run with --output-dir set would still
+        # get written to a spurious, wrongly-extensioned "<slug>.py" file.
+        if self.is_project and self.output_dir and final_code.strip():
             if self.output_shape == OutputShape.MULTI_FILE:
-                # multi_file: each file_owner already wrote its own file in _file_owner_run
-                _debug_log(f"[{self.task_id}] multi_file: file_owners wrote individual files")
+                # multi_file: each file_owner already wrote its own file in _file_owner_run —
+                # collect those into self.files_written so callers (hm.py's "Files written:"
+                # list, is_code detection for terminal rendering) actually see them. Without
+                # this, root.files_written stays [] even though files genuinely exist on disk.
+                self.files_written = [f for child in self.children for f in child.files_written]
+                _debug_log(f"[{self.task_id}] multi_file: collected {len(self.files_written)} file(s) from file_owners")
             elif self._output_file:
-                out_path = pathlib.Path(self.output_dir) / self._output_file
+                # self._output_file can be an absolute path here — debug mode's
+                # plan often echoes back the exact path the user asked to fix.
+                # _confine_to_output_dir keeps that from silently bypassing
+                # --output-dir: pathlib's `/` operator would otherwise discard
+                # output_dir entirely the moment the right-hand side is absolute.
+                out_path = _confine_to_output_dir(pathlib.Path(self._output_file), pathlib.Path(self.output_dir))
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text(final_code)
+                self.files_written.append(out_path)
                 _debug_log(f"[{self.task_id}] wrote final output: {out_path} ({len(final_code)} bytes)")
             else:
                 slug = re.sub(r"[^a-z0-9]+", "_", self.root_task.lower())[:48].strip("_")
                 out_path = pathlib.Path(self.output_dir) / f"{slug}.py"
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text(final_code)
+                self.files_written.append(out_path)
                 _debug_log(f"[{self.task_id}] wrote final output: {out_path} ({len(final_code)} bytes)")
 
         self.status = AgentStatus.DONE
@@ -1096,13 +1345,24 @@ class AgentNode:
             self._emit()
             return
 
+        # Compile structured contracts for each worker
+        worker_specs = await self._brief_workers(worker_specs, semaphore)
+
+        # Budget check happens HERE — after the only await in this method,
+        # not before it. Sibling file_owners run concurrently (spawned
+        # together via asyncio.gather in _root_run) and each used to check
+        # _budget() before its own _brief_workers() await, so every sibling
+        # read the SAME stale registry size before any of them had
+        # registered their real children — the combined total spawned across
+        # all siblings could exceed the budget even though each individually
+        # "respected" it. Checking now, with no await between this line and
+        # actually constructing/registering phase1_children below, makes the
+        # check atomic with respect to other coroutines: nothing else can run
+        # in between on asyncio's single-threaded event loop.
         budget = self._budget() - 1
         if len(worker_specs) > budget:
             _debug_log(f"[{self.task_id}] budget trim workers {len(worker_specs)}→{budget}")
             worker_specs = worker_specs[:budget]
-
-        # Compile structured contracts for each worker
-        worker_specs = await self._brief_workers(worker_specs, semaphore)
 
         # Build index: fn_name → worker_spec index within this domain
         domain_fns: dict[str, int] = {}
@@ -1132,6 +1392,7 @@ class AgentNode:
                 parent_id=self.task_id,
                 child_index=child_index,
                 root_task=self.root_task,
+                registry=self.registry,
                 role=AgentRole.WORKER,
                 model_class=_safe_model_class(ws.get("model_class", "worker")),
                 output_shape=self.output_shape,
@@ -1143,6 +1404,7 @@ class AgentNode:
                 output_dir=self.output_dir,
                 sudo_callback=self.sudo_callback,
                 on_shell_run=self.on_shell_run,
+                allow_shell=self.allow_shell,
                 _interfaces=self._interfaces,
                 _task_type=self._task_type,
                 _source_file=self._source_file,
@@ -1252,9 +1514,10 @@ class AgentNode:
                 and self.output_dir
                 and self._output_file
                 and self.result.strip()):
-            _fo_out = pathlib.Path(self.output_dir) / self._output_file
+            _fo_out = _confine_to_output_dir(pathlib.Path(self._output_file), pathlib.Path(self.output_dir))
             _fo_out.parent.mkdir(parents=True, exist_ok=True)
             _fo_out.write_text(self.result)
+            self.files_written.append(_fo_out)
             _debug_log(f"[{self.task_id}] wrote {self._output_file} ({len(self.result)} bytes)")
         self.status = AgentStatus.DONE
         self._emit()
@@ -1506,7 +1769,16 @@ class AgentNode:
                 sig_m = re.search(r'(def \w+\((?:[^()]*|\[[^\[\]]*\])*\)\s*(?:->\s*[^\n:]+)?)', task)
                 sig = sig_m.group(1).strip() if sig_m else ""
                 fn_m = re.search(r'def (\w+)\s*\(', sig)
-                fn_name = fn_m.group(1) if fn_m else f"fn_{index+1}"
+                # Domain-scoped, not just "fn_{index}": when this fallback fires in
+                # MULTIPLE file_owner domains for the same task (common — a bad
+                # contract-compiler response in one domain often means the same
+                # model struggled on siblings too), a bare "fn_1"/"fn_2" collides
+                # across domains. Since generate-mode assembly does a plain
+                # concatenation with no dedup, a later domain's same-named function
+                # silently shadows an earlier one at Python load time — no error,
+                # just permanently dead code. Domain-scoping guarantees uniqueness.
+                _domain_prefix = re.sub(r"[^a-z0-9_]+", "_", self.domain.lower()).strip("_") or "domain"
+                fn_name = fn_m.group(1) if fn_m else f"{_domain_prefix}_fn_{index+1}"
                 calls_m = re.search(r'[Cc]alls?:\s*\[([^\]]+)\]', task)
                 calls_list = [c.strip() for c in calls_m.group(1).split(",")] if calls_m else []
                 return {
@@ -1539,7 +1811,16 @@ class AgentNode:
             if clean.startswith("```"):
                 lines = clean.split("\n")
                 clean = "\n".join(l for l in lines[1:] if l.strip() != "```")
-            parsed = json.loads(clean)
+            try:
+                parsed = json.loads(clean)
+            except json.JSONDecodeError:
+                # Same repair _parse_orchestrate_raw uses: the "what" field is
+                # natural-language prose and the model frequently emits literal
+                # newlines inside it, breaking naive json.loads with
+                # "Unterminated string" — this was the #1 cause of falling back
+                # to _minimal_contract, which produces non-unique fn_N names
+                # that silently collide across domains (see comment below).
+                parsed = json.loads(_repair_json_strings(clean))
             if isinstance(parsed, list) and len(parsed) == len(worker_specs):
                 contracts = parsed
                 _debug_log(f"[{self.task_id}] compiled {len(contracts)} contracts for '{self.domain}'")
@@ -1632,25 +1913,42 @@ class AgentNode:
 
             if self._task_type == "debug" and self._source_file:
                 # ── DEBUG WORKER: fix one specific bug in the source file ─────
-                sig_m = _re.search(r'(def \w+\([^)]*\)\s*(?:->\s*[^\n:]+)?)', self.task)
-                sig_line = sig_m.group(1).strip() if sig_m else ""
+                # Language-aware — this used to assume Python's "def name(...)"
+                # unconditionally, so a JS/CSS debug fix got Python-flavored
+                # instructions (and a ```python fence) no matter the actual
+                # target language.
+                _dbg_lang = (self._lang or "python").lower()
+                _dbg_fence = {"js": "javascript", "ts": "typescript", "py": "python"}.get(_dbg_lang, _dbg_lang)
+                _dbg_is_py = _dbg_lang in ("py", "python")
+                _dbg_is_js = _dbg_lang in ("js", "javascript", "ts", "typescript")
+                unit = "function" if (_dbg_is_py or _dbg_is_js) else "rule block"
+
+                if _dbg_is_py:
+                    sig_m = _re.search(r'(def \w+\([^)]*\)\s*(?:->\s*[^\n:]+)?)', self.task)
+                    sig_line = sig_m.group(1).strip() if sig_m else ""
+                elif _dbg_is_js:
+                    sig_m = _re.search(r'(function\s+\w+\s*\([^)]*\))', self.task)
+                    sig_line = sig_m.group(1).strip() if sig_m else ""
+                else:
+                    sig_m = _re.search(r'([.#]?[\w-]+)\s*\{', self.task)
+                    sig_line = f"selector: {sig_m.group(1)}" if sig_m else ""
 
                 system = "\n".join(filter(None, [
-                    "You are a single-function bug-fix worker. These constraints are ABSOLUTE:",
+                    f"You are a single-{unit}-fix worker. These constraints are ABSOLUTE:",
                     f"SIGNATURE: {sig_line}" if sig_line else "",
-                    "• Output ONLY the corrected function — exact same name and signature as above.",
-                    "• Do NOT output the entire file. One function only.",
-                    "• Wrap output in ONE fenced block: ```python\n<fixed function>\n```",
+                    f"• Output ONLY the corrected {unit} — exact same name and signature as above.",
+                    f"• Do NOT output the entire file. One {unit} only.",
+                    f"• Wrap output in ONE fenced block: ```{_dbg_fence}\n<fixed {unit}>\n```",
                 ]))
 
                 worker_scope = (
-                    "YOU ARE A BUG-FIX WORKER. You will receive the full source file for context "
-                    "and a specific bug to fix. Output ONLY the corrected function — nothing else.\n\n"
+                    f"YOU ARE A BUG-FIX WORKER. You will receive the full source file for context "
+                    f"and a specific bug to fix. Output ONLY the corrected {unit} — nothing else.\n\n"
                     "RULES:\n"
                     "• Fix the exact bug described — do not change anything else\n"
-                    "• Keep the exact same function name and signature\n"
-                    "• Write ONLY that one function — no other functions, no main block\n"
-                    "• Wrap output in ONE fenced block: ```python\n<fixed function>\n```"
+                    f"• Keep the exact same {unit} name and signature\n"
+                    f"• Write ONLY that one {unit} — no other functions/rules, no extra code\n"
+                    f"• Wrap output in ONE fenced block: ```{_dbg_fence}\n<fixed {unit}>\n```"
                 )
 
             else:
@@ -1794,23 +2092,26 @@ class AgentNode:
 
         if self.role == AgentRole.WORKER and self.is_project:
             if self._task_type == "debug" and self._source_file:
-                # Extract just the target function from source to stay within token limits.
-                # The function name comes from the first `def fn_name` in the task description.
-                import re as _re2
-                _fn_m = _re2.search(r'def (\w+)\s*\(', self.task)
-                _fn_name = _fn_m.group(1) if _fn_m else None
-                if _fn_name:
-                    _fn_pattern = re.compile(
-                        rf'^(def {re.escape(_fn_name)}\s*\(.*?)(?=\n^(?:def |class )|\Z)',
-                        re.DOTALL | re.MULTILINE,
+                # Extract just the target unit from source to stay within token
+                # limits. Language-aware (see _debug_unit_name_from_task /
+                # _debug_unit_span) — non-Python task descriptions aren't
+                # guaranteed to contain a literal signature the way Python
+                # ones are, so this also tries cross-referencing any quoted
+                # identifier in the task against real definitions in source.
+                _dbg_lang2 = (self._lang or "python").lower()
+                _dbg_fence2 = {"js": "javascript", "ts": "typescript", "py": "python"}.get(_dbg_lang2, _dbg_lang2)
+                _unit_name = _debug_unit_name_from_task(_dbg_lang2, self.task, self._source_file)
+                if _unit_name:
+                    _span = _debug_unit_span(_dbg_lang2, self._source_file, _unit_name)
+                    _fn_context = (
+                        f"```{_dbg_fence2}\n{self._source_file[_span[0]:_span[1]].strip()}\n```"
+                        if _span else "(unit not found in source)"
                     )
-                    _fn_m2 = _fn_pattern.search(self._source_file)
-                    _fn_context = f"```python\n{_fn_m2.group(0).strip()}\n```" if _fn_m2 else "(function not found in source)"
                 else:
-                    _fn_context = "(could not identify target function)"
+                    _fn_context = "(could not identify target unit)"
                 user_prompt = (
                     f"{worker_scope}\n\n"
-                    f"Current (broken) function:\n{_fn_context}\n\n"
+                    f"Current (broken) code:\n{_fn_context}\n\n"
                     f"Bug to fix: {self.task}{ws_context}"
                 )
             else:
@@ -1849,8 +2150,18 @@ class AgentNode:
                 cmd = cmd.strip()
                 if not cmd:
                     continue
-                _debug_log(f"[{self.task_id}] SHELL: {cmd}")
-                output = await _exec_command(cmd, self.output_dir, self.sudo_callback)
+                if not self.allow_shell:
+                    # Shell execution is opt-in (--allow-shell) — with no human
+                    # confirmation gate on individual ##RUN## commands, any agent
+                    # (including one acting on a prompt-injected or hallucinated
+                    # instruction) previously had a direct, silent line to
+                    # arbitrary shell execution, sudo-elevation included. Default
+                    # to refusing rather than running unconfirmed commands.
+                    output = "[SHELL DISABLED] Shell execution requires --allow-shell. Command not run."
+                    _debug_log(f"[{self.task_id}] SHELL BLOCKED (no --allow-shell): {cmd}")
+                else:
+                    _debug_log(f"[{self.task_id}] SHELL: {cmd}")
+                    output = await _exec_command(cmd, self.output_dir, self.sudo_callback)
                 run_results.append(f"$ {cmd}\n{output}")
                 if self.on_shell_run:
                     await self.on_shell_run(cmd, output)
@@ -2092,44 +2403,51 @@ class AgentNode:
 
     def _splice_debug_fixes(self, sections: list[str]) -> str:
         """
-        Replace functions in the source file with fixed versions from workers.
-        Each section is a worker's output containing one corrected function.
-        Functions are matched by name and replaced in-place.
+        Replace units (functions/rules) in the source file with fixed
+        versions from workers. Each section is a worker's output containing
+        one corrected unit, matched by name and replaced in-place.
+        Language-aware (see _debug_unit_name/_debug_unit_span) — this used to
+        assume Python's `def name(` syntax unconditionally, so any non-Python
+        fix silently no-op'd: the pattern never matched, the source came back
+        byte-for-byte unchanged, and the caller still reported "Files written: ✓".
+        This runs on the ROOT node, which never gets its own _lang populated
+        (only file_owner/worker children do, from the plan's per-domain "lang"
+        field) — fall back to the first file_owner's _lang rather than
+        silently defaulting to "python" regardless of the real target language.
         """
-        import ast as _ast
-
+        lang = (self._lang or (self.children[0]._lang if self.children else "") or "python").lower()
+        fence_lang = {"js": "javascript", "ts": "typescript", "py": "python"}.get(lang, lang)
+        is_python = lang in ("py", "python")
         result = self._source_file
 
         for section in sections:
-            # Extract the fixed function code from the section
-            code = _extract_code_for_bin(section)
+            code = _extract_code_for_bin(section) if is_python else _extract_content_for_bin(section, fence_lang)
             if not code.strip():
                 continue
 
-            # Find the function name in the fixed code
-            fn_m = re.search(r'^def (\w+)\s*\(', code, re.MULTILINE)
-            if not fn_m:
-                _debug_log(f"[{self.task_id}] splice: no function found in section, skipping")
+            name = _debug_unit_name(lang, code)
+            if not name:
+                _debug_log(f"[{self.task_id}] splice: no {lang} unit found in section, skipping")
                 continue
-            fn_name = fn_m.group(1)
 
-            # Find the function in the source file and replace it
-            # Match: def fn_name(...): ... up to the next top-level def/class or EOF
-            pattern = re.compile(
-                rf'^(def {re.escape(fn_name)}\s*\(.*?)(?=\n^(?:def |class )|\Z)',
-                re.DOTALL | re.MULTILINE,
-            )
-            if pattern.search(result):
-                result = pattern.sub(code.rstrip(), result, count=1)
-                _debug_log(f"[{self.task_id}] splice: replaced {fn_name}")
+            span = _debug_unit_span(lang, result, name)
+            if span:
+                start, end = span
+                # Direct slicing, not re.sub(code, ...) — a plain-string
+                # re.sub replacement interprets backreferences like \1 or \g<..>
+                # if the fixed code happens to contain them (e.g. a regex
+                # literal), silently corrupting the splice.
+                result = result[:start] + code.rstrip() + result[end:]
+                _debug_log(f"[{self.task_id}] splice: replaced {name}")
             else:
-                # Function not found in source — append it
+                # Unit not found in source — append it
                 result = result.rstrip() + "\n\n" + code.strip() + "\n"
-                _debug_log(f"[{self.task_id}] splice: {fn_name} not found in source, appended")
+                _debug_log(f"[{self.task_id}] splice: {name} not found in source, appended")
 
-        # Deduplicate top-level functions: if the same name appears twice (old + new),
-        # keep the last definition. Split on `\ndef ` boundaries at column 0.
-        result = _dedup_top_level_fns(result)
+        if is_python:
+            # Deduplicate top-level functions: if the same name appears twice
+            # (old + new), keep the last definition.
+            result = _dedup_top_level_fns(result)
         return result
 
     # ── Tree helpers ──────────────────────────────────────────────────────────

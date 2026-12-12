@@ -204,26 +204,51 @@ def _print_error(msg: str):
         print(f"✗ {msg}", file=sys.stderr)
 
 
-def _print_result(text: str):
+def _print_result(text: str, is_code: bool = False):
+    """
+    is_code=True: this is raw, unfenced source (project/file-writing tasks
+    assemble their final result as plain code with '# == domain ==' headers,
+    not markdown — see agents/node.py _root_run). Feeding that straight to
+    Markdown() is wrong: outside a fenced block, CommonMark treats consecutive
+    lines as one paragraph (collapsing multi-line functions onto one line)
+    and reads __name__ / __main__ as bold-emphasis markers, silently eating
+    the double underscores. Wrapping in a plain ``` fence makes Markdown
+    render it verbatim instead. The file already written to disk is never
+    affected by this — only the terminal preview was ever wrong.
+    """
     if _RICH:
-        console.print(Markdown(text))
+        if is_code and not text.lstrip().startswith("```"):
+            console.print(Markdown(f"```\n{text}\n```"))
+        else:
+            console.print(Markdown(text))
     else:
         print(text)
 
 
-def _print_stats(agents: int, per_key: dict, tokens: int, key_health: dict):
-    # Show per-key usage: gemini1:2  gemini2:1  groq1:3
-    # Rate-limited keys get a ! suffix
+def _print_stats(agents: int, per_key_calls: dict, per_key_tokens: dict, tokens: int, key_health: list):
+    # Show per-source usage for THIS request only: gemini1:2c/840t  groq1:3c/1.2kt
+    # ! = temporarily rate-limited, ✗ = over its daily cap (resets 00:00 EST)
+    # key_health is one row per PHYSICAL key (already deduplicated server-side —
+    # see pool.key_table() — so a key shared across ORC/ANALYST/WORKER shows once).
     limited: set[str] = set()
-    for keys in key_health.values():
-        for k in keys:
-            if k.get("rate_limited") and k.get("label"):
-                limited.add(k["label"])
+    capped: set[str] = set()
+    for k in key_health:
+        label = k.get("label")
+        if not label:
+            continue
+        if k.get("rate_limited"):
+            limited.add(label)
+        if k.get("daily_exhausted"):
+            capped.add(label)
 
-    parts = [
-        f"{label}:{calls}{'!' if label in limited else ''}"
-        for label, calls in sorted(per_key.items())
-    ]
+    def _fmt(n: int) -> str:
+        return f"{n/1000:.1f}k" if n >= 1000 else str(n)
+
+    parts = []
+    for label, calls in sorted(per_key_calls.items()):
+        marker = "✗" if label in capped else ("!" if label in limited else "")
+        tok = per_key_tokens.get(label, 0)
+        parts.append(f"{label}:{calls}c/{_fmt(tok)}t{marker}")
     summary = "  ".join(parts) if parts else "—"
     msg = f"⬡ {agents} agent{'s' if agents != 1 else ''}  {summary}  ~{tokens} tok"
     if _RICH:
@@ -234,7 +259,8 @@ def _print_stats(agents: int, per_key: dict, tokens: int, key_health: dict):
 
 # ── Core streaming task ───────────────────────────────────────────────────────
 
-def run_task(task: str, history: list[dict], output_dir: str | None = None) -> str | None:
+def run_task(task: str, history: list[dict], output_dir: str | None = None,
+             allow_shell: bool = False) -> str | None:
     """
     Stream a task to the server. Returns the result text, or None on error.
     Shows a live growing tree of agents while work is in progress.
@@ -244,7 +270,7 @@ def run_task(task: str, history: list[dict], output_dir: str | None = None) -> s
 
     req_id = uuid.uuid4().hex
     cwd = output_dir if output_dir else os.getcwd()
-    payload = {"task": task, "cwd": cwd, "request_id": req_id}
+    payload = {"task": task, "cwd": cwd, "request_id": req_id, "allow_shell": allow_shell}
 
     result_text:   list[str]  = []
     error_text:    list[str]  = []
@@ -358,7 +384,9 @@ def run_task(task: str, history: list[dict], output_dir: str | None = None) -> s
         return None
 
     result = result_text[0] if result_text else ""
-    _print_result(result)
+    # Project tasks (files_written non-empty) assemble raw unfenced code —
+    # render it as a code block, not prose Markdown (see _print_result).
+    _print_result(result, is_code=bool(files_written))
 
     if files_written:
         if _RICH:
@@ -374,7 +402,8 @@ def run_task(task: str, history: list[dict], output_dir: str | None = None) -> s
         s = stats_data[0]
         _print_stats(
             agents=s.get("agents", 0),
-            per_key=s.get("per_key_calls", {}),
+            per_key_calls=s.get("per_key_calls", {}),
+            per_key_tokens=s.get("per_key_tokens", {}),
             tokens=s.get("tokens_this_msg", 0),
             key_health=s.get("key_health", {}),
         )
@@ -400,31 +429,59 @@ def show_status():
         tokens = data.get("tokens", {})
         console.print(
             f"  [dim]Tokens today:[/dim]  {tokens.get('day_total', 0):,}  "
-            f"[dim]session:[/dim] {tokens.get('session_total', 0):,}"
+            f"[dim]session:[/dim] {tokens.get('session_total', 0):,}  "
+            f"[dim](resets {tokens.get('reset_at', '00:00 America/New_York')})[/dim]"
         )
-
-        by_calls = tokens.get("by_provider_calls", {})
-        if by_calls:
-            console.print(f"  [dim]API calls today:[/dim]  " +
-                          "  ".join(f"{k}:{v}" for k, v in by_calls.items()))
 
         providers = data.get("providers", [])
         if providers:
             t = Table(show_header=True, header_style="bold dim", box=None, padding=(0, 2))
             t.add_column("Provider")
-            t.add_column("Model", style="dim")
-            t.add_column("Calls", justify="right")
-            t.add_column("Keys", justify="right")
             for p in providers:
-                t.add_row(p, "", "", "")
+                t.add_row(p)
             console.print()
             console.print(t)
+
+        # Daily usage table — one row per PHYSICAL source key (server already
+        # deduplicates keys shared across CLASS_ blocks via pool.key_table()).
+        key_health = data.get("key_health", [])
+        if key_health:
+            dt = Table(
+                title="Daily usage (per physical key, resets 00:00 EST)",
+                show_header=True, header_style="bold dim", box=None, padding=(0, 2),
+            )
+            dt.add_column("Source")
+            dt.add_column("Used by", style="dim")
+            dt.add_column("Tokens today", justify="right")
+            dt.add_column("Daily limit", justify="right")
+            dt.add_column("Status")
+            for k in sorted(key_health, key=lambda r: r.get("label", "")):
+                limit = k.get("daily_limit")
+                limit_str = f"{limit:,}" if limit else "—"
+                if k.get("daily_exhausted"):
+                    status = "[red]capped[/red]"
+                elif k.get("rate_limited"):
+                    status = "[yellow]rate-limited[/yellow]"
+                else:
+                    status = "[green]ok[/green]"
+                dt.add_row(
+                    k.get("label", "?"), ", ".join(k.get("roles", [])),
+                    f"{k.get('tokens_today', 0):,}", limit_str, status,
+                )
+            console.print()
+            console.print(dt)
         print()
     else:
         ok = "UP" if data.get("ok") else "DOWN"
         print(f"Server: {ok}  {SERVER_URL}")
         tokens = data.get("tokens", {})
-        print(f"Tokens today: {tokens.get('day_total', 0):,}")
+        print(f"Tokens today: {tokens.get('day_total', 0):,} (resets {tokens.get('reset_at', '00:00 America/New_York')})")
+        for k in data.get("key_health", []):
+            limit = k.get("daily_limit")
+            limit_str = f"/{limit}" if limit else ""
+            flag = " CAPPED" if k.get("daily_exhausted") else (" RATE-LIMITED" if k.get("rate_limited") else "")
+            roles = ", ".join(k.get("roles", []))
+            print(f"  {k.get('label','?')} ({roles}): {k.get('tokens_today', 0)}{limit_str} tok today{flag}")
 
 
 # ── REPL ──────────────────────────────────────────────────────────────────────
@@ -432,7 +489,7 @@ def show_status():
 PROMPT_NORMAL = "\033[1;35m❯\033[0m "
 PROMPT_BUSY   = "\033[2m…\033[0m "
 
-def repl():
+def repl(allow_shell: bool = False):
     history = _load_history()
     if _RICH:
         console.print("[bold]HiveMind[/bold] [dim]— Ctrl+C or 'exit' to quit[/dim]\n")
@@ -455,7 +512,7 @@ def repl():
             continue
 
         history.append({"role": "user", "text": task, "ts": time.time()})
-        result = run_task(task, history)
+        result = run_task(task, history, allow_shell=allow_shell)
         if result:
             history.append({"role": "assistant", "text": result, "ts": time.time()})
         _save_history(history)
@@ -478,6 +535,10 @@ def main():
                         help="Don't auto-launch server if not running")
     parser.add_argument("--output-dir", metavar="DIR",
                         help="Directory to write output files into (created if needed)")
+    parser.add_argument(
+        "--allow-shell", action="store_true",
+        help="Allow agents to execute ##RUN## shell commands (disabled by default)",
+    )
     args = parser.parse_args()
 
     if args.status:
@@ -497,14 +558,14 @@ def main():
             import pathlib
             out_dir = str(pathlib.Path(args.output_dir).expanduser().resolve())
             pathlib.Path(out_dir).mkdir(parents=True, exist_ok=True)
-        result = run_task(task, history, output_dir=out_dir)
+        result = run_task(task, history, output_dir=out_dir, allow_shell=args.allow_shell)
         if result:
             history.append({"role": "user",      "text": task,   "ts": time.time()})
             history.append({"role": "assistant",  "text": result, "ts": time.time()})
             _save_history(history)
         sys.exit(0 if result else 1)
     else:
-        repl()
+        repl(allow_shell=args.allow_shell)
 
 
 if __name__ == "__main__":

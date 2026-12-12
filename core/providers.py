@@ -3,10 +3,11 @@ Provider Pool Manager
 Loads providers from .env and maps them to ModelClass buckets.
 
 .env convention:
-  CLASS_<NAME>_BASE_URL  = https://...
-  CLASS_<NAME>_MODEL     = model-id
-  CLASS_<NAME>_KEYS      = key1,key2,...
-  CLASS_<NAME>_CLASS     = orchestrator | analyst | worker | fast
+  CLASS_<NAME>_BASE_URL     = https://...
+  CLASS_<NAME>_MODEL        = model-id
+  CLASS_<NAME>_KEYS         = key1,key2,...
+  CLASS_<NAME>_CLASS        = orchestrator | analyst | worker | fast
+  CLASS_<NAME>_DAILY_LIMIT  = <tokens>  (optional — per-key daily token cap)
 
   Legacy PROVIDER_ROOT_* is imported as ORCHESTRATOR for backwards compat.
   Legacy PROVIDER_TIER1_* → ANALYST, TIER2_* → WORKER, the rest → WORKER.
@@ -16,17 +17,36 @@ At runtime, pool.for_class(ModelClass.ORCHESTRATOR) returns the best
 available provider for that class, falling back up the capability ladder
 if the preferred class is exhausted or unconfigured:
   FAST → WORKER → ANALYST → ORCHESTRATOR (escalation on exhaustion)
+
+Daily usage table:
+  Each physical API key tracks its own token usage for the current day
+  (source = key, identified by its `label`, e.g. "groq1"). The table resets
+  at 00:00 America/New_York. If a key defines DAILY_LIMIT and crosses it,
+  that key stops being selected (like a rate limit, but until EOD instead
+  of a 60s cooldown) — the pool escalates to the next class instead.
+  Since the same physical key can appear in multiple CLASS_ blocks (see
+  ApiKey sharing below), the *lowest* DAILY_LIMIT configured for it wins.
 """
+import datetime
 import os
 import random
 import time
 from dataclasses import dataclass, field
 from typing import Optional
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 from core.model_classes import ModelClass
 
 load_dotenv()
+
+# Daily tables (usage counters + reset boundary) are anchored to US Eastern,
+# independent of whatever timezone the host process runs in.
+EST = ZoneInfo("America/New_York")
+
+
+def _today_est() -> str:
+    return datetime.datetime.now(EST).date().isoformat()
 
 
 class AllProvidersExhausted(RuntimeError):
@@ -39,12 +59,38 @@ class ApiKey:
     value: str
     provider_name: str
     calls: int = 0
+    tokens: int = 0                # lifetime (session) token usage — never resets
     rate_limited: bool = False
     rate_limited_at: float = 0.0
+    roles: list[str] = field(default_factory=list)   # every CLASS_/PROVIDER_ block that shares this physical key
+
+    # ── Daily usage table (per physical key, resets 00:00 America/New_York) ──
+    daily_tokens: int = 0
+    daily_limit: Optional[int] = None   # None = unlimited
+    _daily_day: str = field(default_factory=_today_est)
 
     COOLDOWN = 60.0
 
+    def _check_daily_rollover(self):
+        today = _today_est()
+        if today != self._daily_day:
+            self._daily_day = today
+            self.daily_tokens = 0
+
+    def daily_exhausted(self) -> bool:
+        self._check_daily_rollover()
+        return self.daily_limit is not None and self.daily_tokens >= self.daily_limit
+
+    def add_usage(self, tokens: int):
+        """Record actual usage for one completed call against THIS key only."""
+        self._check_daily_rollover()
+        self.calls += 1
+        self.tokens += tokens
+        self.daily_tokens += tokens
+
     def is_available(self) -> bool:
+        if self.daily_exhausted():
+            return False
         if not self.rate_limited:
             return True
         if time.monotonic() - self.rate_limited_at > self.COOLDOWN:
@@ -72,6 +118,10 @@ class Provider:
         return sum(k.calls for k in self.api_keys)
 
     @property
+    def tokens(self) -> int:
+        return sum(k.tokens for k in self.api_keys)
+
+    @property
     def keys(self) -> list[str]:
         return [k.value for k in self.api_keys]
 
@@ -90,6 +140,10 @@ class Provider:
                 "label": f"{self.name.lower()}{i + 1}",
                 "key_suffix": k.value[-6:],
                 "calls": k.calls,
+                "tokens_total": k.tokens,
+                "tokens_today": k.daily_tokens,
+                "daily_limit": k.daily_limit,
+                "daily_exhausted": k.daily_exhausted(),
                 "rate_limited": k.rate_limited,
             }
             for i, k in enumerate(self.api_keys)
@@ -99,16 +153,24 @@ class Provider:
 def _make_provider(name: str, base_url: str, model: str, raw_keys: str,
                    model_class: ModelClass, extra_headers: dict,
                    weight: int = 1,
-                   key_registry: dict | None = None) -> Provider:
+                   key_registry: dict | None = None,
+                   daily_limit: Optional[int] = None) -> Provider:
     keys = []
     for v in raw_keys.split(","):
         v = v.strip()
         if not v:
             continue
         if key_registry is not None and v in key_registry:
-            keys.append(key_registry[v])   # reuse shared object
+            ak = key_registry[v]   # reuse shared object — same physical key
+            if daily_limit is not None:
+                # Same key may appear under several CLASS_ blocks (ORC/ANALYST/
+                # WORKER) with different limits configured — the physical key
+                # has one real quota, so the strictest configured value wins.
+                ak.daily_limit = daily_limit if ak.daily_limit is None else min(ak.daily_limit, daily_limit)
+            ak.roles.append(name)
+            keys.append(ak)
         else:
-            ak = ApiKey(value=v, provider_name=name)
+            ak = ApiKey(value=v, provider_name=name, roles=[name])
             if key_registry is not None:
                 key_registry[v] = ak
             keys.append(ak)
@@ -131,6 +193,11 @@ def _parse_class(raw: str) -> ModelClass:
         "fast":         ModelClass.FAST,
     }
     return mapping.get(raw.strip().lower(), ModelClass.WORKER)
+
+
+def _parse_daily_limit(env_var: str) -> Optional[int]:
+    raw = os.environ.get(env_var, "").strip()
+    return int(raw) if raw.isdigit() else None
 
 
 # Escalation order when preferred class is exhausted
@@ -174,8 +241,10 @@ class ProviderPool:
                     mc  = _parse_class(cls_s)
                     raw_w = os.environ.get(f"CLASS_{name}_WEIGHT", "1").strip()
                     w   = int(raw_w) if raw_w.isdigit() else 1
+                    dl  = _parse_daily_limit(f"CLASS_{name}_DAILY_LIMIT")
                     p   = _make_provider(name, url, model, raw, mc, _extra_headers(url),
-                                         weight=w, key_registry=self._key_registry)
+                                         weight=w, key_registry=self._key_registry,
+                                         daily_limit=dl)
                     loaded.append((name, p))
 
         # ── Legacy PROVIDER_ROOT_* → ORCHESTRATOR ────────────────────────────
@@ -185,7 +254,8 @@ class ProviderPool:
             root_model = os.environ.get("PROVIDER_ROOT_MODEL", "gpt-4o").strip()
             p = _make_provider("ROOT", root_url, root_model, root_keys,
                                ModelClass.ORCHESTRATOR, _extra_headers(root_url),
-                               key_registry=self._key_registry)
+                               key_registry=self._key_registry,
+                               daily_limit=_parse_daily_limit("PROVIDER_ROOT_DAILY_LIMIT"))
             loaded.append(("ROOT", p))
 
         # ── Legacy PROVIDER_TIER1_* → ANALYST ────────────────────────────────
@@ -195,7 +265,8 @@ class ProviderPool:
             tier1_model = os.environ.get("PROVIDER_TIER1_MODEL", "gpt-3.5-turbo").strip()
             p = _make_provider("TIER1", tier1_url, tier1_model, tier1_keys,
                                ModelClass.ANALYST, _extra_headers(tier1_url),
-                               key_registry=self._key_registry)
+                               key_registry=self._key_registry,
+                               daily_limit=_parse_daily_limit("PROVIDER_TIER1_DAILY_LIMIT"))
             loaded.append(("TIER1", p))
 
         # ── Legacy PROVIDER_TIER2_* → WORKER ─────────────────────────────────
@@ -205,7 +276,8 @@ class ProviderPool:
             tier2_model = os.environ.get("PROVIDER_TIER2_MODEL", "gpt-3.5-turbo").strip()
             p = _make_provider("TIER2", tier2_url, tier2_model, tier2_keys,
                                ModelClass.WORKER, _extra_headers(tier2_url),
-                               key_registry=self._key_registry)
+                               key_registry=self._key_registry,
+                               daily_limit=_parse_daily_limit("PROVIDER_TIER2_DAILY_LIMIT"))
             loaded.append(("TIER2", p))
 
         # ── Legacy PROVIDER_<NAME>_* (everything else) → WORKER ──────────────
@@ -223,7 +295,8 @@ class ProviderPool:
                 if url and raw:
                     p = _make_provider(name, url, model, raw,
                                        ModelClass.WORKER, _extra_headers(url),
-                                       key_registry=self._key_registry)
+                                       key_registry=self._key_registry,
+                                       daily_limit=_parse_daily_limit(f"PROVIDER_{name}_DAILY_LIMIT"))
                     loaded.append((name, p))
 
         if not loaded:
@@ -321,11 +394,40 @@ class ProviderPool:
             {
                 "name": p.name, "model": p.model,
                 "class": p.model_class.value,
-                "calls": p.calls, "errors": p.errors,
+                "calls": p.calls, "tokens": p.tokens, "errors": p.errors,
                 "keys": len(p.api_keys), "key_status": p.key_status(),
             }
             for p in self.tiers
         ]
+
+    def key_table(self) -> list[dict]:
+        """
+        One row per PHYSICAL key, deduplicated — the authoritative source list
+        for usage/cap reporting. The same key intentionally appears under
+        multiple CLASS_ blocks (see module docstring KEY STRATEGY: keys are
+        shared objects so a key hammered by workers gets fewer ORC calls too),
+        so summing Provider.key_status() across classes double/triple-counts
+        every shared key's usage. self._key_registry already holds exactly one
+        ApiKey per physical key — this just formats it for display, with a
+        label derived from whichever class first registered it.
+        """
+        counters: dict[str, int] = {}
+        rows = []
+        for ak in self._key_registry.values():
+            base = (ak.roles[0] if ak.roles else ak.provider_name).lower()
+            counters[base] = counters.get(base, 0) + 1
+            rows.append({
+                "label": f"{base}{counters[base]}",
+                "key_suffix": ak.value[-6:],
+                "roles": list(ak.roles),
+                "calls": ak.calls,
+                "tokens_total": ak.tokens,
+                "tokens_today": ak.daily_tokens,
+                "daily_limit": ak.daily_limit,
+                "daily_exhausted": ak.daily_exhausted(),
+                "rate_limited": ak.rate_limited,
+            })
+        return rows
 
 
 # Singleton

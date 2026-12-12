@@ -46,12 +46,12 @@ def ensure_env():
         sys.exit(1)
 
 
-async def run_task(task: str, max_agents: int):
+async def run_task(task: str, max_agents: int, allow_shell: bool = False):
     from agents.node import AgentNode, AgentRole
-    import agents.node as _node_module
     from core.providers import get_pool
 
-    _node_module._agent_registry.clear()
+    # No registry reset needed here — AgentNode.registry is created fresh
+    # per root task (see AgentNode.__post_init__), not a shared module global.
 
     pool = get_pool()
     console.print(
@@ -59,7 +59,7 @@ async def run_task(task: str, max_agents: int):
     )
 
     semaphore = asyncio.Semaphore(max_agents)
-    root = AgentNode(task=task, depth=0, role=AgentRole.ORCHESTRATOR)
+    root = AgentNode(task=task, depth=0, role=AgentRole.ORCHESTRATOR, allow_shell=allow_shell)
 
     await root.run(semaphore)
 
@@ -121,6 +121,10 @@ def main():
         help="Max concurrent agents (default: 8)",
     )
     parser.add_argument("--interactive", "-i", action="store_true")
+    parser.add_argument(
+        "--allow-shell", action="store_true",
+        help="Allow agents to execute ##RUN## shell commands (disabled by default)",
+    )
     args = parser.parse_args()
 
     async def loop():
@@ -134,7 +138,7 @@ def main():
                 if not task.strip():
                     break
             first = False
-            await run_task(task=task.strip(), max_agents=args.max_agents)
+            await run_task(task=task.strip(), max_agents=args.max_agents, allow_shell=args.allow_shell)
             if not args.interactive:
                 break
 

@@ -9,7 +9,7 @@ Endpoints:
   WS   /ws/chat         → WebSocket streaming
 
 Config: loads from ~/.config/hivemind/.env first, falls back to repo .env
-Token tracking: in-memory, resets at EOD 23:59:59 via scheduled task
+Token tracking: in-memory, per-source (per API key), resets at 00:00 America/New_York
 """
 
 import asyncio
@@ -48,54 +48,57 @@ from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 # ── Token meter ───────────────────────────────────────────────────────────────
-# Tracks estimated tokens per session and accumulated per-day total.
-# Resets at EOD 23:59:59 local time. In-memory only — no persistence.
-# Token counts are estimates: we count words*1.3 as a rough proxy since
-# the OpenAI-compat APIs used here don't return usage in all responses.
+# Tracks per-SOURCE (physical API key) usage — never a single "winner" source
+# guessed after the fact. Each request's actual per-key deltas (calls + real
+# token usage, read back from core.providers.ApiKey — see core/llm.py where
+# each call records usage against the one key that made it) are added here.
+# Resets at 00:00 America/New_York, same boundary as the per-key daily caps.
+# In-memory only — no persistence across process restarts.
 
-def _estimate_tokens(text: str) -> int:
-    return max(1, int(len(text.split()) * 1.3))
+from core.providers import EST
 
 class TokenMeter:
     def __init__(self):
         self._day: str = ""
         self.day_total: int = 0
         self.session_total: int = 0
-        self._by_provider_tokens: dict[str, int] = {}   # token estimates per provider
-        self._by_provider_calls: dict[str, int] = {}    # API call counts per provider (EOD)
+        self._by_key_tokens: dict[str, int] = {}   # real usage per source id (e.g. "groq1")
+        self._by_key_calls: dict[str, int] = {}
         self._reset_day()
 
     def _today(self) -> str:
-        return datetime.date.today().isoformat()
+        return datetime.datetime.now(EST).date().isoformat()
 
     def _reset_day(self):
         self._day = self._today()
         self.day_total = 0
-        self._by_provider_tokens = {}
-        self._by_provider_calls = {}
+        self._by_key_tokens = {}
+        self._by_key_calls = {}
 
     def _check_rollover(self):
         if self._today() != self._day:
             self._reset_day()
 
-    def add(self, text: str, provider: str = "unknown", calls: int = 0) -> int:
+    def add(self, per_key_tokens: dict[str, int], per_key_calls: dict[str, int]) -> int:
+        """Record this request's real per-source deltas. Returns total tokens added."""
         self._check_rollover()
-        n = _estimate_tokens(text)
-        self.day_total += n
-        self.session_total += n
-        self._by_provider_tokens[provider] = self._by_provider_tokens.get(provider, 0) + n
-        if calls:
-            self._by_provider_calls[provider] = self._by_provider_calls.get(provider, 0) + calls
-        return n
+        total = sum(per_key_tokens.values())
+        self.day_total += total
+        self.session_total += total
+        for label, n in per_key_tokens.items():
+            self._by_key_tokens[label] = self._by_key_tokens.get(label, 0) + n
+        for label, n in per_key_calls.items():
+            self._by_key_calls[label] = self._by_key_calls.get(label, 0) + n
+        return total
 
     def snapshot(self) -> dict:
         self._check_rollover()
         return {
             "day_total": self.day_total,
             "session_total": self.session_total,
-            "by_provider": dict(self._by_provider_tokens),
-            "by_provider_calls": dict(self._by_provider_calls),
-            "reset_at": "23:59:59",
+            "by_key_tokens": dict(self._by_key_tokens),
+            "by_key_calls": dict(self._by_key_calls),
+            "reset_at": "00:00 America/New_York",
         }
 
 METER = TokenMeter()
@@ -121,9 +124,13 @@ async def health():
         from core.providers import get_pool
         pool = get_pool()
         providers = [f"{p.name}({p.model_class.value})" for p in pool.tiers]
-        return {"ok": True, "providers": providers, "tokens": METER.snapshot()}
+        # Daily usage table — ONE row per physical key (pool.key_table() already
+        # dedupes keys shared across CLASS_ blocks; see its docstring for why
+        # that matters). Includes tokens_today / daily_limit / daily_exhausted.
+        key_health = pool.key_table()
+        return {"ok": True, "providers": providers, "tokens": METER.snapshot(), "key_health": key_health}
     except Exception as e:
-        return {"ok": False, "error": str(e), "providers": [], "tokens": METER.snapshot()}
+        return {"ok": False, "error": str(e), "providers": [], "tokens": METER.snapshot(), "key_health": []}
 
 # ── Sudo password injection ───────────────────────────────────────────────────
 @app.post("/sudo-input")
@@ -138,16 +145,19 @@ async def sudo_input(body: dict):
     return {"ok": True}
 
 # ── Core task runner ──────────────────────────────────────────────────────────
-async def _run_task(task: str, cwd: str | None = None, request_id: str | None = None) -> AsyncIterator[dict]:
+async def _run_task(task: str, cwd: str | None = None, request_id: str | None = None,
+                     allow_shell: bool = False) -> AsyncIterator[dict]:
     """Run a HiveMind task and yield status/result dicts as it progresses."""
     import uuid as _uuid
-    from agents.node import AgentNode, AgentRole, _agent_registry
-    import agents.node as _node_module
+    from agents.node import AgentNode, AgentRole
     from core.providers import get_pool
     from pathlib import Path
 
-    # Reset global agent state between runs
-    _node_module._agent_registry.clear()
+    # No registry reset needed here — AgentNode.registry is created fresh per
+    # root task (see AgentNode.__post_init__), not a shared module global.
+    # That's what makes two concurrent requests on this same server process
+    # safe: each gets its own isolated agent count instead of clobbering
+    # whichever other request is still mid-flight.
 
     pool = get_pool()
     req_id = request_id or _uuid.uuid4().hex
@@ -188,15 +198,14 @@ async def _run_task(task: str, cwd: str | None = None, request_id: str | None = 
 
     yield {"type": "status", "text": "planning…"}
 
-    # Snapshot call counts before the run so we can compute per-request deltas
+    # Snapshot per-key call + token counts before the run so we can compute
+    # per-request deltas — keyed by physical source id (e.g. "gemini_orc1"),
+    # deduplicated via pool.key_table() so a key shared across CLASS_ blocks
+    # (see KEY STRATEGY in core/providers.py) is counted once, not once per
+    # class it's aliased under.
     _pre = pool.stats()
     calls_before: dict[str, int] = {s["name"]: s["calls"] for s in _pre}
-    # per-key: keyed by label (e.g. "gemini1")
-    key_calls_before: dict[str, int] = {
-        k["label"]: k["calls"]
-        for s in _pre if "key_status" in s
-        for k in s["key_status"]
-    }
+    key_before: dict[str, dict] = {k["label"]: k for k in pool.key_table()}
 
     output_dir = Path(cwd) if cwd else None
     root = AgentNode(
@@ -206,6 +215,7 @@ async def _run_task(task: str, cwd: str | None = None, request_id: str | None = 
         sudo_callback=sudo_callback,
         on_shell_run=on_shell_run,
         on_update=on_update,
+        allow_shell=allow_shell,
     )
     semaphore = asyncio.Semaphore(8)
 
@@ -242,9 +252,9 @@ async def _run_task(task: str, cwd: str | None = None, request_id: str | None = 
     result_text = root.result or ""
     all_nodes = root.all_nodes()
     agent_count = len(all_nodes)
-    full_text = task + " " + " ".join(n.result for n in all_nodes if n.result)
 
-    # Per-request deltas (calls this run only, not cumulative)
+    # Per-request deltas (this run only, not cumulative) — provider-level, for
+    # the coarse summary line.
     stats = pool.stats()
     per_provider_calls: dict[str, int] = {}
     for s in stats:
@@ -252,27 +262,30 @@ async def _run_task(task: str, cwd: str | None = None, request_id: str | None = 
         if delta > 0:
             per_provider_calls[s["name"]] = delta
 
-    # Token estimate attributed to top provider by delta calls
-    top = max(per_provider_calls.items(), key=lambda x: x[1], default=("unknown", 0))
-    tokens_used = METER.add(full_text, top[0], calls=top[1])
-    for name, delta in per_provider_calls.items():
-        if name != top[0]:
-            METER._by_provider_calls[name] = METER._by_provider_calls.get(name, 0) + delta
-
-    # Per-key call deltas for this request (e.g. {"gemini1": 2, "groq1": 1})
+    # Per-source (per physical key) deltas — the actual usage marker: only a
+    # key that really served a call shows up here, with exactly what it used.
+    # No 1:1 "every source touched gets equal credit" and no single "top"
+    # source absorbing the whole request's usage — each key gets its own delta.
+    # pool.key_table() is already deduplicated (one row per physical key, not
+    # one per CLASS_ block it's shared under) — iterating stats[...]["key_status"]
+    # here instead would triple-count any key shared across ORC/ANALYST/WORKER.
+    key_table = pool.key_table()
     per_key_calls: dict[str, int] = {}
-    for s in stats:
-        for k in s.get("key_status", []):
-            delta = k["calls"] - key_calls_before.get(k["label"], 0)
-            if delta > 0:
-                per_key_calls[k["label"]] = delta
+    per_key_tokens: dict[str, int] = {}
+    for k in key_table:
+        before = key_before.get(k["label"], {"calls": 0, "tokens_total": 0})
+        call_delta = k["calls"] - before.get("calls", 0)
+        token_delta = k["tokens_total"] - before.get("tokens_total", 0)
+        if call_delta > 0:
+            per_key_calls[k["label"]] = call_delta
+        if token_delta > 0:
+            per_key_tokens[k["label"]] = token_delta
 
-    # Key health snapshot (full status for rate-limit display)
-    key_health: dict[str, list[dict]] = {
-        s["name"]: s["key_status"]
-        for s in stats
-        if "key_status" in s
-    }
+    tokens_used = METER.add(per_key_tokens, per_key_calls)
+
+    # Key health snapshot (full daily table for rate-limit/cap display) — same
+    # deduplicated table, taken after the run so callers see post-run status.
+    key_health = key_table
 
     yield {"type": "status", "text": f"done — {agent_count} agent(s)"}
     # Send usage BEFORE result so the widget has stats when the result bubble is added
@@ -281,6 +294,7 @@ async def _run_task(task: str, cwd: str | None = None, request_id: str | None = 
         "agents": agent_count,
         "per_provider_calls": per_provider_calls,
         "per_key_calls": per_key_calls,
+        "per_key_tokens": per_key_tokens,
         "tokens_this_msg": tokens_used,
         "tokens": METER.snapshot(),
         "key_health": key_health,
@@ -300,9 +314,10 @@ async def chat_http(body: dict):
 
     cwd = (body.get("cwd") or "").strip() or None
     request_id = (body.get("request_id") or "").strip() or None
+    allow_shell = bool(body.get("allow_shell", False))
 
     async def stream():
-        async for msg in _run_task(task, cwd=cwd, request_id=request_id):
+        async for msg in _run_task(task, cwd=cwd, request_id=request_id, allow_shell=allow_shell):
             yield json.dumps(msg) + "\n"
 
     return StreamingResponse(
@@ -324,8 +339,9 @@ async def chat_ws(ws: WebSocket):
                 continue
             cwd_ws = (data.get("cwd") or "").strip() or None
             req_id_ws = (data.get("request_id") or "").strip() or None
+            allow_shell_ws = bool(data.get("allow_shell", False))
 
-            async for msg in _run_task(task, cwd=cwd_ws, request_id=req_id_ws):
+            async for msg in _run_task(task, cwd=cwd_ws, request_id=req_id_ws, allow_shell=allow_shell_ws):
                 await ws.send_json(msg)
 
     except WebSocketDisconnect:
@@ -337,17 +353,20 @@ async def chat_ws(ws: WebSocket):
             pass
 
 # ── EOD token reset scheduler ─────────────────────────────────────────────────
+# NOTE: per-key daily caps (core.providers.ApiKey) roll over lazily on their own
+# every time they're checked, regardless of this task — this just keeps the
+# widget's aggregate METER display in sync with that same 00:00 EST boundary.
 async def _schedule_eod_reset():
-    """Sleep until 23:59:59 local time, reset meter, repeat."""
+    """Sleep until 00:00 America/New_York, reset meter, repeat."""
     while True:
-        now = datetime.datetime.now()
-        tomorrow = now.replace(hour=23, minute=59, second=59, microsecond=0)
-        if now >= tomorrow:
-            tomorrow += datetime.timedelta(days=1)
+        now = datetime.datetime.now(EST)
+        tomorrow = (now + datetime.timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
         wait = (tomorrow - now).total_seconds()
         await asyncio.sleep(wait)
         METER._reset_day()
-        print(f"[server] token meter reset at EOD", file=sys.stderr)
+        print(f"[server] token meter reset at 00:00 EST", file=sys.stderr)
 
 @app.on_event("startup")
 async def startup():
