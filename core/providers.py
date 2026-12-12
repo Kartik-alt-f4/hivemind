@@ -8,6 +8,8 @@ Loads providers from .env and maps them to ModelClass buckets.
   CLASS_<NAME>_KEYS         = key1,key2,...
   CLASS_<NAME>_CLASS        = orchestrator | analyst | worker | fast
   CLASS_<NAME>_DAILY_LIMIT  = <tokens>  (optional — per-key daily token cap)
+  CLASS_<NAME>_TIMEOUT      = <seconds> (optional — per-call HTTP timeout, default 60;
+                                         local models need far more, see CLASS_LOCAL_*)
 
   Legacy PROVIDER_ROOT_* is imported as ORCHESTRATOR for backwards compat.
   Legacy PROVIDER_TIER1_* → ANALYST, TIER2_* → WORKER, the rest → WORKER.
@@ -112,6 +114,7 @@ class Provider:
     extra_headers: dict[str, str] = field(default_factory=dict)
     errors: int = 0
     weight: int = 1   # dispatch weight — higher = more calls routed here
+    timeout: float = 60.0   # per-call HTTP timeout (seconds)
 
     @property
     def calls(self) -> int:
@@ -154,7 +157,8 @@ def _make_provider(name: str, base_url: str, model: str, raw_keys: str,
                    model_class: ModelClass, extra_headers: dict,
                    weight: int = 1,
                    key_registry: dict | None = None,
-                   daily_limit: Optional[int] = None) -> Provider:
+                   daily_limit: Optional[int] = None,
+                   timeout: float = 60.0) -> Provider:
     keys = []
     for v in raw_keys.split(","):
         v = v.strip()
@@ -176,7 +180,7 @@ def _make_provider(name: str, base_url: str, model: str, raw_keys: str,
             keys.append(ak)
     return Provider(name=name, base_url=base_url, model=model,
                     api_keys=keys, model_class=model_class,
-                    extra_headers=extra_headers, weight=weight)
+                    extra_headers=extra_headers, weight=weight, timeout=timeout)
 
 
 def _extra_headers(base_url: str) -> dict[str, str]:
@@ -242,9 +246,11 @@ class ProviderPool:
                     raw_w = os.environ.get(f"CLASS_{name}_WEIGHT", "1").strip()
                     w   = int(raw_w) if raw_w.isdigit() else 1
                     dl  = _parse_daily_limit(f"CLASS_{name}_DAILY_LIMIT")
+                    raw_t = os.environ.get(f"CLASS_{name}_TIMEOUT", "").strip()
+                    t   = float(raw_t) if raw_t.isdigit() else 60.0
                     p   = _make_provider(name, url, model, raw, mc, _extra_headers(url),
                                          weight=w, key_registry=self._key_registry,
-                                         daily_limit=dl)
+                                         daily_limit=dl, timeout=t)
                     loaded.append((name, p))
 
         # ── Legacy PROVIDER_ROOT_* → ORCHESTRATOR ────────────────────────────

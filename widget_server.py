@@ -47,6 +47,8 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
+from core import local_router
+
 # ── Token meter ───────────────────────────────────────────────────────────────
 # Tracks per-SOURCE (physical API key) usage — never a single "winner" source
 # guessed after the fact. Each request's actual per-key deltas (calls + real
@@ -128,7 +130,9 @@ async def health():
         # dedupes keys shared across CLASS_ blocks; see its docstring for why
         # that matters). Includes tokens_today / daily_limit / daily_exhausted.
         key_health = pool.key_table()
-        return {"ok": True, "providers": providers, "tokens": METER.snapshot(), "key_health": key_health}
+        local = await asyncio.to_thread(local_router.status) if local_router.enabled() else None
+        return {"ok": True, "providers": providers, "tokens": METER.snapshot(), "key_health": key_health,
+                "local": local}
     except Exception as e:
         return {"ok": False, "error": str(e), "providers": [], "tokens": METER.snapshot(), "key_health": []}
 
@@ -143,6 +147,52 @@ async def sudo_input(body: dict):
         return {"ok": False, "error": "no pending sudo request for that id"}
     await q.put(password)
     return {"ok": True}
+
+# ── Local model routing ───────────────────────────────────────────────────────
+# One GPU holds one local model; core/local_router.py picks which, once per
+# task. hm calls /route before /chat, asks the user when the answer is "ask",
+# and calls /local/switch to load. Router calls block (HTTP probes, a model
+# load can take minutes), so they run in a thread instead of stalling the
+# event loop for every other request.
+
+_active_tasks = 0   # tasks running now — a switch would pull the model out from under them
+
+
+@app.get("/local")
+async def local_status():
+    return await asyncio.to_thread(local_router.status)
+
+
+@app.post("/route")
+async def route(body: dict):
+    task = (body.get("task") or "").strip()
+    if not local_router.enabled():
+        return {"enabled": False, "task": task}
+    d = await asyncio.to_thread(local_router.decide, task, busy=_active_tasks > 0)
+    return {"enabled": True, **d.to_dict()}
+
+
+@app.post("/route/choice")
+async def route_choice(body: dict):
+    local_router.record_choice(str(body.get("id", "")), str(body.get("choice", "")))
+    return {"ok": True}
+
+
+@app.post("/local/switch")
+async def local_switch(body: dict):
+    role = body.get("role")
+    if role not in local_router.ROLES:
+        return {"ok": False, "error": f"role must be one of {', '.join(local_router.ROLES)}"}
+    if _active_tasks > 0:
+        return {"ok": False, "error": f"{_active_tasks} task(s) still running on the loaded model"}
+    return await asyncio.to_thread(local_router.switch, role)
+
+
+@app.post("/local/stop")
+async def local_stop():
+    if _active_tasks > 0:
+        return {"ok": False, "error": f"{_active_tasks} task(s) still running on the loaded model"}
+    return await asyncio.to_thread(local_router.stop)
 
 # ── Core task runner ──────────────────────────────────────────────────────────
 async def _run_task(task: str, cwd: str | None = None, request_id: str | None = None,
@@ -220,6 +270,8 @@ async def _run_task(task: str, cwd: str | None = None, request_id: str | None = 
     semaphore = asyncio.Semaphore(8)
 
     # Run the agent tree; drain event_q frequently for near-real-time updates
+    global _active_tasks
+    _active_tasks += 1
     run_task = asyncio.create_task(root.run(semaphore))
     heartbeat_counter = 0
     try:
@@ -238,6 +290,7 @@ async def _run_task(task: str, cwd: str | None = None, request_id: str | None = 
             yield event_q.get_nowait()
     finally:
         _sudo_queues.pop(req_id, None)
+        _active_tasks -= 1
 
     try:
         run_task.result()

@@ -5,6 +5,10 @@ Usage:
   hm "your task"          one-shot, streams result
   hm                      interactive REPL (Ctrl+C or 'exit' to quit)
   hm --status             show server health + key usage
+  hm --route "task"       show which local model the router would pick, run nothing
+
+Local models (when LOCAL_* is set in .env): start a task with /light, /heavy
+or /code to force a model, or /fast to answer with whatever is loaded.
 """
 import sys
 import os
@@ -470,6 +474,20 @@ def show_status():
                 )
             console.print()
             console.print(dt)
+
+        local = data.get("local")
+        if local:
+            loaded = local.get("loaded_name") or "nothing"
+            took = local.get("last_load_seconds")
+            gpu = local.get("gpu_used_mib")
+            console.print(
+                f"\n  [dim]Local model:[/dim] {loaded}"
+                + (f" [dim](loaded in {took:.0f} s)[/dim]" if took else "")
+                + (f"  [dim]GPU:[/dim] {gpu:,} MiB" if gpu is not None else "")
+            )
+            for role, m in local.get("models", {}).items():
+                mark = "[green]●[/green]" if role == local.get("loaded") else "[dim]○[/dim]"
+                console.print(f"    {mark} /{role:<5} {m['name']}" + ("  [dim](thinking on)[/dim]" if m.get("think") else ""))
         print()
     else:
         ok = "UP" if data.get("ok") else "DOWN"
@@ -482,6 +500,84 @@ def show_status():
             flag = " CAPPED" if k.get("daily_exhausted") else (" RATE-LIMITED" if k.get("rate_limited") else "")
             roles = ", ".join(k.get("roles", []))
             print(f"  {k.get('label','?')} ({roles}): {k.get('tokens_today', 0)}{limit_str} tok today{flag}")
+        local = data.get("local")
+        if local:
+            print(f"Local model: {local.get('loaded_name') or 'nothing'}  GPU: {local.get('gpu_used_mib')} MiB")
+            for role, m in local.get("models", {}).items():
+                print(f"  {'*' if role == local.get('loaded') else ' '} /{role:<5} {m['name']}")
+
+
+# ── Local model routing ───────────────────────────────────────────────────────
+
+def route_task(task: str, dry_run: bool = False) -> str | None:
+    """
+    Ask the server which local model should run `task` (core/local_router.py)
+    and load it if needed — asking first when the router recommends a switch.
+    Returns the task to run (override prefix removed), or None if it shouldn't
+    run now. A no-op when local models aren't configured.
+    dry_run: show the decision, change nothing, return None.
+    """
+    import httpx
+    from rich.markup import escape
+
+    try:
+        d = httpx.post(f"{SERVER_URL}/route", json={"task": task}, timeout=90).json()
+    except Exception as e:
+        _print_error(f"Router unreachable: {e}")
+        return None
+    if not d.get("enabled"):
+        if dry_run:
+            _print_dim("Local routing is off (no LOCAL_* models in .env).")
+        return None if dry_run else task
+
+    if dry_run:
+        _print_dim(escape(f"[{d['via']}] {d['action']}: {d['message']}"))
+        return None
+
+    action = d["action"]
+    if action == "use":
+        _print_dim(escape(d["message"]))
+        return d["task"]
+    if action == "wait":
+        _print_error(d["message"])
+        return None
+    if action == "ask":
+        if sys.stdin.isatty():
+            try:
+                ans = input(f"\033[1;33m?\033[0m {d['message']} ").strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print()
+                return None
+            choice = "stay" if ans in ("s", "stay", "n", "no") else "switch"
+        else:
+            choice = "switch"   # nobody to ask — take the recommendation
+        try:
+            httpx.post(f"{SERVER_URL}/route/choice", json={"id": d["id"], "choice": choice}, timeout=5)
+        except Exception:
+            pass
+        if choice == "stay":
+            _print_dim(escape(f"→ staying on {d['loaded_name']}"))
+            return d["task"]
+    else:   # switch
+        _print_dim(escape(d["message"]))
+
+    t0 = time.monotonic()
+    try:
+        if _RICH:
+            with console.status(f"[dim]loading {escape(d['target_name'])}…[/dim]"):
+                r = httpx.post(f"{SERVER_URL}/local/switch", json={"role": d["target"]}, timeout=None).json()
+        else:
+            r = httpx.post(f"{SERVER_URL}/local/switch", json={"role": d["target"]}, timeout=None).json()
+    except Exception as e:
+        _print_error(f"Switch failed: {e}")
+        return None
+    if not r.get("ok"):
+        _print_error(r.get("error", "switch failed"))
+        for line in r.get("log_tail", []):
+            _print_dim(escape(line))
+        return None
+    _print_dim(escape(f"✓ {r['name']} ready ({time.monotonic() - t0:.0f} s)"))
+    return d["task"]
 
 
 # ── REPL ──────────────────────────────────────────────────────────────────────
@@ -511,6 +607,9 @@ def repl(allow_shell: bool = False):
             show_status()
             continue
 
+        task = route_task(task)
+        if not task:
+            continue
         history.append({"role": "user", "text": task, "ts": time.time()})
         result = run_task(task, history, allow_shell=allow_shell)
         if result:
@@ -531,6 +630,8 @@ def main():
     )
     parser.add_argument("task", nargs="*", help="Task to run (omit for REPL)")
     parser.add_argument("--status", action="store_true", help="Show server health")
+    parser.add_argument("--route", action="store_true",
+                        help="Show which local model the router would pick for the task; run nothing")
     parser.add_argument("--no-server", action="store_true",
                         help="Don't auto-launch server if not running")
     parser.add_argument("--output-dir", metavar="DIR",
@@ -550,8 +651,14 @@ def main():
             _print_error("Could not start server. Run widget_server.py manually.")
             sys.exit(1)
 
+    if args.route:
+        route_task(" ".join(args.task), dry_run=True)
+        return
+
     if args.task:
-        task = " ".join(args.task)
+        task = route_task(" ".join(args.task))
+        if not task:
+            sys.exit(1)
         history = _load_history()
         out_dir = None
         if args.output_dir:

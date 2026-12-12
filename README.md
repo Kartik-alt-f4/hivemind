@@ -104,6 +104,40 @@ Legacy `PROVIDER_<NAME>_*` (no `CLASS_` prefix) is still supported, treated as `
 
 ---
 
+## Local Models (routed)
+
+With `LOCAL_*` set in `.env` (see the LOCAL MODELS block in `.env.example`), HiveMind can run tasks on local [Colibrì](https://github.com/JustVugg/colibri) models. A small GPU holds one model at a time, so `core/local_router.py` picks **which model is loaded, once per task**, before the agent tree starts — never per LLM call, since a switch costs a full model load.
+
+| Role | Used for | Falls back to |
+|---|---|---|
+| `light` | email, summaries, answers with strict format rules | heavy, code |
+| `heavy` | long threads, pasted documents, hard reasoning | code, light |
+| `code`  | code | heavy, light |
+
+How a task is routed, cheapest first:
+1. **Your override wins.** Start the task with `/light`, `/heavy` or `/code` to load that model without being asked, or `/fast` to answer with whatever is loaded now.
+2. **Rules:** code in the request (fences, tracebacks, file names) → code; long input or a pasted email thread → heavy; email/summary/format wording → light; coding words → code.
+3. **The loaded model classifies it** (one short JSON call) when no rule matches. Nothing loaded → light.
+
+Then it compares that with what's loaded:
+- **use** — that model is loaded, or one that covers it is (heavy and code both cover light, so they never reload for a light job);
+- **switch** — nothing is loaded, or you forced a model: load it;
+- **ask** — another model is recommended: `Qwen3.6-35B-A3B recommended (pasted email thread). Switch? [Enter = switch · s = stay on Qwen3-4B]`;
+- **wait** — nothing is loaded and something else (a game) is using the GPU.
+
+A switch is refused while another task is still running on the loaded model. Every decision, and every answer to an `ask`, is appended to `~/.local/share/hivemind/router_log.jsonl` — `stay` answers are overrides, the data for tuning the rules.
+
+```bash
+hm --route "draft a reply to Priya"    # show the decision, run nothing
+hm "/heavy plan the offsite"            # force the heavy model
+hm --status                             # loaded model, GPU memory, configured roles
+python tests/test_local_router.py       # routing logic, no GPU needed
+```
+
+Server endpoints: `GET /local`, `POST /route {task}`, `POST /route/choice {id, choice}`, `POST /local/switch {role}`, `POST /local/stop`.
+
+---
+
 ## Tuning
 
 | Setting | Value | Where | Effect |
@@ -159,6 +193,11 @@ Read this before starting new work — it's the north star for what's actually b
 - [x] **A bug-fix request classified `simple` could never read or write a file.** Fixed at two levels: the classify prompt now explicitly forbids `"simple"` whenever the task references an existing file by path (routes to `complex`+`debug` instead), and `_root_run` has a defensive code-level override that forces the same reroute if the model doesn't comply. Verified live: the original tier-3 CLI kwarg bug, which previously produced only chat advice and touched nothing, now reads the real file, patches it, and the fix runs correctly.
 - [x] **`_splice_debug_fixes()` was hardcoded to Python's `def` syntax**, so any non-Python debug fix silently no-op'd while still reporting `"Files written: ✓"`. Added language-aware unit matching (`_debug_unit_name`/`_debug_unit_span`/`_find_brace_block`) covering JS/TS `function name() { ... }` and CSS `selector { ... }` with real brace-depth tracking (not a fragile single regex — verified it correctly spans a function containing nested `if { }` blocks), extended to the debug-worker's own prompt/context-extraction and the cross-domain dedup step (both were also Python-only), and fixed two bugs found while verifying: the root node's `_lang` is never populated (only file_owner/worker children get it from the plan) so the splice fell back to "python" regardless of the real target language — now falls back to the first file_owner's `_lang`; and the `"# ══ domain ══"` header built for generate-mode's human-readable view was leaking into debug-mode's unfenced sections and getting spliced into non-Python output (invalid syntax — JS has no `#` comment). Verified live end-to-end on a real JS bug: fix applied correctly, output valid, ran and produced the right result. Separately confirmed (not fixed, noted below): the debug unit model only understands function/rule-shaped bugs — a duplicate top-level `const` declaration isn't an addressable "unit," so a worker asked to fix that class of bug will invent a plausible-sounding but wrong target rather than fail loudly.
 - [x] **`_agent_registry` was a bare module-level global with no per-run isolation, and the `MAX_TOTAL_AGENTS` budget check had a TOCTOU race.** Reproduced both deterministically before fixing: (1) a "Task A" with 10 real registered agents saw its computed budget silently reset from 30 to 40 the instant any other task called the same global `.clear()`, making its 10 real children invisible to the cap; (2) two sibling file_owners each wanting 5 workers, with only 5 slots of real budget left, would (pre-fix) both read the same stale snapshot before either registered anything. Fixed by moving the registry onto `AgentNode.registry` — created fresh per root task in `__post_init__`, explicitly threaded to every child via `registry=self.registry` — so each task's whole tree shares one isolated dict instead of a process-wide global; and by moving `_file_owner_run`'s budget check to happen immediately after its one `await` (contract compilation) instead of before it, with no yield point between the check and actually constructing/registering children, making it atomic with respect to concurrently-running siblings. Verified: the same two deterministic repros now show fully isolated registries and correctly serialized sibling budget checks (5 requested + 5 requested against 5 real slots → 2 granted, 0 granted, total 39/40 — never overshoots); two real concurrent HTTP requests through the live server (including one multi-agent task running alongside a trivial one) both completed correctly with independent, uncorrupted agent counts.
+
+### Added (2026-12-11 session)
+
+- [x] **Local model router** (`core/local_router.py`, `/route` + `/local/*` endpoints, `hm --route`, `/light` `/heavy` `/code` `/fast` overrides) — see Local Models above. Tested: routing-logic suite (`tests/test_local_router.py`), plus live loads/switches on an RTX 3050 Ti (4 GB).
+- [x] **Per-provider HTTP timeout** (`CLASS_<NAME>_TIMEOUT`, default unchanged at 60 s) — local models answering a full-length request at 12-20 tok/s blew through the old hardcoded 60 s.
 
 ### Open — prioritized, in the order we work on them (2026-09-24 design review)
 

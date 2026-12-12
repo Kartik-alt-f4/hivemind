@@ -108,7 +108,7 @@ async def chat(
         }
 
         try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
+            async with httpx.AsyncClient(timeout=p.timeout) as client:
                 resp = await client.post(
                     f"{p.base_url}/chat/completions",
                     headers={
