@@ -52,14 +52,40 @@ _inflight = 0                       # requests being answered by the loaded mode
 _inflight_lock = threading.Lock()
 
 
+_preset = set(os.environ)          # real environment variables always win over the file
+_env_file: Path | None = None
+_env_mtime = 0.0
+_env_keys: set[str] = set()
+
+
 def load_env_file(path: Path):
-    """KEY=VALUE lines into os.environ; variables already set win."""
+    """KEY=VALUE lines into os.environ (variables set in the real environment
+    win). Called again whenever the file changes, so a model swap
+    (swap_model.py) takes effect without restarting the service."""
+    global _env_file, _env_mtime, _env_keys
+    _env_file, _env_mtime = path, path.stat().st_mtime
+    seen = set()
     for line in path.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, val = line.split("=", 1)
-        os.environ.setdefault(key.strip(), val.split(" #")[0].strip().strip("\"'"))
+        key = key.strip()
+        if key not in _preset:
+            os.environ[key] = val.split(" #")[0].strip().strip("\"'")
+            seen.add(key)
+    for gone in _env_keys - seen:
+        os.environ.pop(gone, None)
+    _env_keys = seen
+
+
+def reload_env_if_changed():
+    try:
+        if _env_file and _env_file.stat().st_mtime != _env_mtime:
+            load_env_file(_env_file)
+            print(f"[router] config changed — reloaded {_env_file}", file=sys.stderr)
+    except OSError:
+        pass
 
 
 # ── Request helpers ───────────────────────────────────────────────────────────
@@ -143,6 +169,7 @@ class Handler(BaseHTTPRequestHandler):
     # ── GET ───────────────────────────────────────────────────────────────────
 
     def do_GET(self):
+        reload_env_if_changed()
         if self.path == "/health":
             return self._json(200, {"status": "ok", "inflight": _inflight, **lr.status()})
         if self.path == "/v1/models":
@@ -155,6 +182,7 @@ class Handler(BaseHTTPRequestHandler):
     # ── POST ──────────────────────────────────────────────────────────────────
 
     def do_POST(self):
+        reload_env_if_changed()
         body = self._body()
         if self.path == "/v1/chat/completions":
             return self._chat(body)

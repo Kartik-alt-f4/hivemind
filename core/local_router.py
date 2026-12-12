@@ -209,7 +209,10 @@ def loaded_role() -> Optional[str]:
     if served is None:
         return None
     st = _read_state()
-    if served == MODEL_ID and st.get("role") in ROLES and _pid_alive(st.get("pid")):
+    m = configured_models().get(st.get("role"))
+    # The dir check catches a swap (swap_model.py): the old model still
+    # serving under the role's name isn't that role's model any more.
+    if served == MODEL_ID and m and st.get("dir") == m.dir and _pid_alive(st.get("pid")):
         return st["role"]
     return "unknown"
 

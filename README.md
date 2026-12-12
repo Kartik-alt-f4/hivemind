@@ -150,6 +150,18 @@ python3 router_server.py        # http://127.0.0.1:8100/v1  (ROUTER_PORT); reads
 - It owns the GPU: decisions and loads are serialised, and a request in flight blocks swaps. Apps that can ask the user use `POST /route` (decision only), `/route/choice`, `/switch {role}`, `/stop`.
 - **HiveMind through it:** set `LOCAL_ROUTER_URL=http://127.0.0.1:8100`, point `CLASS_LOCAL_BASE_URL` at `http://127.0.0.1:8100/v1` with `CLASS_LOCAL_MODEL=loaded`. `hm` still routes and asks before each task (relayed to the service), and the agent tree's many calls never trigger a swap mid-task.
 
+### Swapping a model (e.g. the fine-tuned light model)
+
+Apps talk to a role (`light`, `heavy`, `code`), never a model, so swapping one is a single command, with no restart and nothing else to change:
+
+```bash
+python3 swap_model.py light path/to/qwen3-4b-ft-Q4_K_M.gguf --name "Qwen3-4B (fine-tuned)"
+```
+
+It imports the GGUF with `coli import`, rewrites `LOCAL_LIGHT_DIR`/`_NAME` in the env file (old values kept as a `# previous:` comment plus a `.bak`), and — if the router is running — loads the new model through it with a test chat. The router re-reads the env file when it changes, and won't keep serving the old model under the role's name. Swapping back is the same command with the old path. Tested by swapping Qwen3-4B-2507 → Qwen3.5-4B (standing in for a fine-tuned model) → back while the old one was loaded: 9.6 s each, the next `auto` request went to the new model.
+
+A LoRA from fine-tuning becomes a GGUF by merging it into the base model, then llama.cpp's `convert_hf_to_gguf.py` and `llama-quantize … Q4_K_M` (the quant the light model was tested at).
+
 Measured (RTX 3050 Ti): email answer incl. a cold load of the light model 8.8 s; pasted thread on the loaded heavy model 5.9 s direct vs 27 s through HiveMind's agent tree.
 
 ---
