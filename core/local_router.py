@@ -8,6 +8,10 @@ Every local model is served on the same port under the fixed model id
 "local", so the pool's CLASS_LOCAL_* provider never changes; only the model
 behind it does.
 
+Fixed slots: any other LOCAL_<SLOT>_DIR (e.g. dm, summary for the game) is
+only used when asked for by name, so swapping the work roles never changes
+it. Slots that point at the same model dir share one load — no reload.
+
 Roles (each optional, configured in .env — see .env.example):
   light — fast model: email, summaries, answers with strict format rules
   heavy — big MoE: long threads, pasted documents, hard reasoning
@@ -43,7 +47,10 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Optional
 
-ROLES = ("light", "heavy", "code")
+ROLES = ("light", "heavy", "code")   # the roles automatic routing chooses between
+# Any other LOCAL_<SLOT>_DIR (e.g. the game's DM_ and SUMMARY_) is a fixed
+# slot: only ever used when asked for by name, never picked by routing, so
+# what runs it stays predictable. Slots sharing a model dir share the load.
 MODEL_ID = "local"   # every local model is served under this id (see module docstring)
 
 DATA_DIR   = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "hivemind"
@@ -129,8 +136,11 @@ def _env_int(name: str, default: int) -> int:
 
 
 def configured_models() -> dict[str, LocalModel]:
+    """Every configured slot: the routing roles first, then fixed slots."""
+    found = [m.group(1).lower() for k in sorted(os.environ)
+             if (m := re.fullmatch(r"LOCAL_([A-Z0-9]+)_DIR", k))]
     out = {}
-    for role in ROLES:
+    for role in [r for r in ROLES if r in found] + [r for r in found if r not in ROLES]:
         d = _env(f"LOCAL_{role.upper()}_DIR")
         if d:
             d = str(Path(d).expanduser())
@@ -161,6 +171,10 @@ def covers(loaded: Optional[str], target: str) -> bool:
 
 
 def resolve_role(role: str, models: dict[str, LocalModel]) -> str:
+    if role not in _FALLBACK:          # a fixed slot: that model or nothing
+        if role in models:
+            return role
+        raise RuntimeError(f"no LOCAL_{role.upper()}_DIR configured")
     for r in _FALLBACK[role]:
         if r in models:
             return r
@@ -217,6 +231,17 @@ def loaded_role() -> Optional[str]:
     return "unknown"
 
 
+def routing_role(loaded: Optional[str], models: dict[str, LocalModel]) -> Optional[str]:
+    """A fixed slot that's loaded counts as the routing role sharing its model
+    dir (the game's dm on the heavy model's files is the heavy model)."""
+    if loaded in ROLES or loaded not in models:
+        return loaded
+    for r in ROLES:
+        if r in models and models[r].dir == models[loaded].dir:
+            return r
+    return loaded
+
+
 def gpu_used_mib() -> Optional[int]:
     """VRAM in use across the NVIDIA card, or None if nvidia-smi isn't available."""
     try:
@@ -238,7 +263,7 @@ def status() -> dict:
         "port": _port(),
         "loaded": role,
         "loaded_name": models[role].name if role in models else ("" if role is None else "another model"),
-        "last_load_seconds": st.get("load_seconds") if role in ROLES else None,
+        "last_load_seconds": st.get("load_seconds") if role in models else None,
         "gpu_used_mib": gpu_used_mib(),
         "models": {r: {"name": m.name, "dir": m.dir, "think": m.think} for r, m in models.items()},
     }
@@ -321,6 +346,7 @@ def decide(task: str, loaded: Optional[str] = ..., busy: bool = False,
     models = configured_models()
     if loaded is ...:
         loaded = loaded_role()
+    loaded = routing_role(loaded, models)
     forced, overridden, task = parse_override(task)
 
     if overridden and forced is None:                     # /fast
@@ -434,6 +460,11 @@ def switch(role: str) -> dict:
     m = models[role]
     with _switch_lock:
         if loaded_role() == role:
+            return {"ok": True, "role": role, "name": m.name, "seconds": 0.0, "already": True}
+        st = _read_state()
+        if _server_up() == MODEL_ID and st.get("dir") == m.dir and _pid_alive(st.get("pid")):
+            # Same model files already loaded under another slot — just relabel.
+            STATE_FILE.write_text(json.dumps({**st, "role": role}))
             return {"ok": True, "role": role, "name": m.name, "seconds": 0.0, "already": True}
         if not (Path(m.dir) / "config.json").is_file():
             return {"ok": False, "error": f"{m.name}: no config.json in {m.dir}"}
